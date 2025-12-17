@@ -4,6 +4,8 @@ import { activityApi } from '@/lib/activityApi';
 import axios from 'axios';
 import { Clock, User, FileText, CheckCircle, Send, Play, Pause, X, Eye, Search } from 'lucide-react';
 import { Input } from '@/components/ui/input';
+import { prefetchWithCache, CACHE_KEYS, hasCache } from '@/utils/cache';
+// Company highlights caching removed - will be re-implemented with metadata-only caching later
 
 interface CompanyHighlightsProps {
   onSelectProject?: (projectId: string, initialTab?: string) => void;
@@ -39,10 +41,11 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [showProgressImageModal, setShowProgressImageModal] = useState<{ url: string, description?: string, uploadedBy?: string, uploadDate?: string } | null>(null);
   
-  // User role and project filtering
+  // User role and project/firm scoping
   const [userRole, setUserRole] = useState<string>('');
   const [assignedProjectIds, setAssignedProjectIds] = useState<string[]>([]);
   const [firmId, setFirmId] = useState<string>('');
+  const [firmProjectIds, setFirmProjectIds] = useState<string[]>([]);
 
   // Load user role and fetch assigned projects on mount
   useEffect(() => {
@@ -50,10 +53,14 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
       const role = localStorage.getItem('userRole') || '';
       const userId = localStorage.getItem('userId') || '';
       const userFirmId = localStorage.getItem('firmId') || '';
-      
+
       setUserRole(role);
       setFirmId(userFirmId);
-      
+      if (userFirmId) {
+        // Preload all project IDs for this firm to enforce firm-level isolation
+        fetchFirmProjects(userFirmId);
+      }
+
       // If VDCR Manager, set active tab to documentation
       if (role === 'vdcr_manager') {
         setActiveTab('documentation');
@@ -68,7 +75,20 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     loadUserData();
   }, []);
   
-  // Fetch assigned project IDs for non-firm-admin users
+  // Fetch all project IDs for the current firm (used for firm_admin scoping and to validate memberships)
+  const fetchFirmProjects = async (firmId: string) => {
+    try {
+      const api = (await import('@/lib/api')).default;
+      const response = await api.get(`/projects?firm_id=eq.${firmId}&select=id`);
+      const projectIds = (response.data as any[]).map((project: any) => project.id).filter(Boolean);
+      setFirmProjectIds([...new Set(projectIds)]);
+    } catch (error) {
+      console.error('Error fetching firm projects for CompanyHighlights:', error);
+      setFirmProjectIds([]);
+    }
+  };
+
+  // Fetch assigned project IDs for non-firm-admin users (scoped to their firm via project memberships)
   const fetchAssignedProjects = async (userId: string) => {
     try {
       const api = (await import('@/lib/api')).default;
@@ -93,13 +113,36 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
   // Fetch milestone updates - Equipment with next milestones
   useEffect(() => {
     const fetchMilestoneUpdates = async () => {
-      setLoading(true);
       try {
-        // Fetch all equipment with next_milestone data
-        const equipment = await fastAPI.getAllEquipmentNearingCompletion(
-          undefined,
-          undefined,
-          userRole === 'firm_admin' ? undefined : assignedProjectIds
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+        // If user has no visible projects, nothing to fetch
+        if (!projectIds || projectIds.length === 0) {
+          setMilestoneUpdates([]);
+          setLoading(false);
+          return;
+        }
+
+        // Fetch all equipment with next_milestone data and cache the raw list
+        const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_MILESTONE}_${userRole || 'none'}_${projectKeyPart}`;
+
+        // Only show loader if we don't already have cached data for this context
+        const hasCached = hasCache(cacheKey);
+        if (!hasCached) {
+          setLoading(true);
+        }
+
+        const equipment = await prefetchWithCache(
+          cacheKey,
+          () => fastAPI.getAllEquipmentNearingCompletion(
+            undefined,
+            undefined,
+            projectIds
+          ),
+          {
+            ttl: 30 * 1000,
+          }
         );
         
         // Filter equipment that has next_milestone - show all equipment with next_milestone set
@@ -132,15 +175,18 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'milestone' && canSeeTab('milestone')) {
       fetchMilestoneUpdates();
     }
-  }, [activeTab, isExpanded, userRole, assignedProjectIds]);
+  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmId, firmProjectIds]);
   
   // Filter data by assigned projects
   const filterByAssignedProjects = (data: any[], projectIdKey: string = 'project_id') => {
-    if (userRole === 'firm_admin') {
-      return data; // Firm admin sees all data
-    }
-    if (assignedProjectIds.length === 0) {
-      return []; // No assigned projects, return empty
+    // Determine which project IDs this user is allowed to see:
+    // - firm_admin: all projects belonging to their firm (firmProjectIds)
+    // - others: only projects they are assigned to (assignedProjectIds)
+    const visibleProjectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+    if (!visibleProjectIds || visibleProjectIds.length === 0) {
+      // No visible projects for this user/firm, so no data should be shown
+      return [];
     }
     return data.filter((item: any) => {
       // Handle nested paths like 'equipment.project_id' or 'vdcr_records.project_id'
@@ -160,8 +206,8 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         itemProjectId = item[projectIdKey] || item.equipment?.[projectIdKey] || item.vdcr_records?.[projectIdKey];
       }
       
-      // If project ID is found, check if it's in assigned projects
-      return itemProjectId && assignedProjectIds.includes(itemProjectId);
+      // If project ID is found, check if it's in the allowed list for this user/firm
+      return itemProjectId && visibleProjectIds.includes(itemProjectId);
     });
   };
 
@@ -207,20 +253,42 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     const abortController = new AbortController();
     let isMounted = true;
     
-    // Set loading immediately when effect runs (before async function)
-    if (isExpanded && activeTab === 'production' && canSeeTab('production')) {
-      setLoading(true);
-    }
-    
     const fetchProductionUpdates = async () => {
       
       try {
         if (productionSubTab === 'key-progress') {
-          // Fetch progress images for Key Progress tab
-          const images = await fastAPI.getAllProgressImages(
-            dateRangeStart, 
-            dateRangeEnd,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+          // Fetch progress image METADATA for Key Progress tab with caching (no image/audio blobs here)
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+          // If user has no visible projects, nothing to fetch
+          if (!projectIds || projectIds.length === 0) {
+            if (isMounted && !abortController.signal.aborted) {
+              setProductionUpdates([]);
+              setLoading(false);
+            }
+            return;
+          }
+
+          const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+          const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_PRODUCTION}_key_progress_${userRole || 'none'}_${timePeriod}_${projectKeyPart}`;
+
+          // Only show loader if we don't already have cached data for this context
+          const hasCached = hasCache(cacheKey);
+          if (!hasCached && isMounted && !abortController.signal.aborted) {
+            setLoading(true);
+          }
+
+          const images = await prefetchWithCache(
+            cacheKey,
+            () => fastAPI.getAllProgressImagesMetadata(
+              dateRangeStart, 
+              dateRangeEnd,
+              projectIds
+            ),
+            {
+              // Short TTL (30s) for testing cache behaviour; increase later for production.
+              ttl: 30 * 1000,
+            }
           );
           
           // Only update state if component is still mounted and request wasn't aborted
@@ -230,11 +298,37 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
             setLoading(false); // Only set loading to false after data is set
           }
         } else {
-          // Fetch progress entries for All Updates tab
-          const entries = await fastAPI.getAllProgressEntries(
-            dateRangeStart, 
-            dateRangeEnd,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+          // All Updates: fetch progress entry METADATA with caching (no image/audio blobs here)
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+          // If user has no visible projects, nothing to fetch
+          if (!projectIds || projectIds.length === 0) {
+            if (isMounted && !abortController.signal.aborted) {
+              setProductionUpdates([]);
+              setLoading(false);
+            }
+            return;
+          }
+
+          const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+          const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_PRODUCTION}_all_updates_${userRole || 'none'}_${timePeriod}_${projectKeyPart}`;
+
+          // Only show loader if we don't already have cached data for this context
+          const hasCached = hasCache(cacheKey);
+          if (!hasCached && isMounted && !abortController.signal.aborted) {
+            setLoading(true);
+          }
+
+          const entries = await prefetchWithCache(
+            cacheKey,
+            () => fastAPI.getAllProgressEntriesMetadata(
+              dateRangeStart,
+              dateRangeEnd,
+              projectIds
+            ),
+            {
+              ttl: 30 * 1000,
+            }
           );
           
           // Only update state if component is still mounted and request wasn't aborted
@@ -270,7 +364,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
       isMounted = false;
       abortController.abort();
     };
-  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds]);
+  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds, firmProjectIds, timePeriod]);
 
   // Fetch equipment card updates (equipment_updated activity logs)
   // NOTE: This runs separately for "All Updates" tab but doesn't affect the main loading state
@@ -280,14 +374,13 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
       // Don't set main loading state here to avoid conflicts
       // Equipment card updates are fetched separately and merged if needed
       try {
-        const projectIds = userRole === 'firm_admin' ? undefined : assignedProjectIds;
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
         
         if (!projectIds || projectIds.length === 0) {
-          if (userRole !== 'firm_admin') {
-            setEquipmentCardUpdates([]);
-            setLoading(false);
-            return;
-          }
+          // No visible projects, so no equipment updates to show
+          setEquipmentCardUpdates([]);
+          setLoading(false);
+          return;
         }
 
         // Fetch equipment activity logs with activity_type = 'equipment_updated'
@@ -537,18 +630,42 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     return filtered;
   }, [milestoneUpdates, milestoneSearchQuery]);
 
-  // Fetch documentation updates - only those with status changes
+  // Fetch documentation updates - only those with status changes (cached metadata)
   useEffect(() => {
     const fetchDocumentationUpdates = async () => {
-      setLoading(true);
       try {
-        // Fetch VDCR records with status changes filtered by updated_at in the selected time range
-        const documents = await fastAPI.getAllVDCRDocuments(
-          dateRangeStart, 
-          dateRangeEnd,
-          userRole === 'firm_admin' ? undefined : assignedProjectIds
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+        // If user has no visible projects, nothing to fetch
+        if (!projectIds || projectIds.length === 0) {
+          setDocumentationUpdates([]);
+          setLoading(false);
+          return;
+        }
+
+        // Fetch VDCR records with status changes filtered by updated_at in the selected time range,
+        // but cache the raw records for a snappier experience when switching back to this tab.
+        const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_DOCUMENTATION}_${userRole || 'none'}_${timePeriod}_${projectKeyPart}`;
+
+        // Only show loader if we don't already have cached data for this context
+        const hasCached = hasCache(cacheKey);
+        if (!hasCached) {
+          setLoading(true);
+        }
+
+        const documents = await prefetchWithCache(
+          cacheKey,
+          () => fastAPI.getAllVDCRDocuments(
+            dateRangeStart, 
+            dateRangeEnd,
+            projectIds
+          ),
+          {
+            ttl: 30 * 1000,
+          }
         );
-        // The API now filters by updated_at, so we just need to ensure we have valid records
+
         const docsArray = Array.isArray(documents) ? documents : [];
         // Filter to only show records with valid status (not null/undefined)
         const statusChangedDocs = docsArray.filter((doc: any) => {
@@ -568,19 +685,43 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'documentation' && canSeeTab('documentation')) {
       fetchDocumentationUpdates();
     }
-  }, [dateRangeStart, dateRangeEnd, activeTab, isExpanded, userRole, assignedProjectIds]);
+  }, [dateRangeStart, dateRangeEnd, activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds, timePeriod]);
 
   // Fetch timeline updates - ALL equipment ordered by days remaining (not filtered by time period)
   // Uses po_cdd (PO-CDD) field instead of completion_date
   useEffect(() => {
     const fetchTimelineUpdates = async () => {
-      setLoading(true);
       try {
-        // Fetch all equipment without date filtering
-        const equipment = await fastAPI.getAllEquipmentNearingCompletion(
-          undefined,
-          undefined,
-          userRole === 'firm_admin' ? undefined : assignedProjectIds
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+        // If user has no visible projects, nothing to fetch
+        if (!projectIds || projectIds.length === 0) {
+          setTimelineUpdates([]);
+          setTimelineUpdatesWithoutDates([]);
+          setLoading(false);
+          return;
+        }
+
+        // Fetch all equipment without date filtering, but cache the raw list
+        const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_TIMELINE}_${userRole || 'none'}_${projectKeyPart}`;
+
+        // Only show loader if we don't already have cached data for this context
+        const hasCached = hasCache(cacheKey);
+        if (!hasCached) {
+          setLoading(true);
+        }
+
+        const equipment = await prefetchWithCache(
+          cacheKey,
+          () => fastAPI.getAllEquipmentNearingCompletion(
+            undefined,
+            undefined,
+            projectIds
+          ),
+          {
+            ttl: 30 * 1000,
+          }
         );
         
         // Separate equipment into two groups: with PO-CDD dates and without
@@ -655,7 +796,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'timeline' && canSeeTab('timeline')) {
       fetchTimelineUpdates();
     }
-  }, [activeTab, isExpanded, userRole, assignedProjectIds]);
+  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds]);
 
   // Clear search queries when switching tabs
   useEffect(() => {
@@ -674,20 +815,30 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         try {
           // CRITICAL FIX: Check which subtab is active and fetch the correct data type
           if (productionSubTab === 'key-progress') {
-            // Fetch progress images for Key Progress tab
-            const images = await fastAPI.getAllProgressImages(
+            // Refresh progress image METADATA for Key Progress tab
+            const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+            if (!projectIds || projectIds.length === 0) {
+              setProductionUpdates([]);
+              return;
+            }
+            const images = await fastAPI.getAllProgressImagesMetadata(
               dateRangeStart, 
               dateRangeEnd,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
+              projectIds
             );
             const filteredImages = filterByAssignedProjects(images, 'equipment.project_id');
             setProductionUpdates(Array.isArray(filteredImages) ? filteredImages : []);
           } else {
             // Fetch progress entries for All Updates tab
+            const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+            if (!projectIds || projectIds.length === 0) {
+              setProductionUpdates([]);
+              return;
+            }
             const entries = await fastAPI.getAllProgressEntries(
               dateRangeStart, 
               dateRangeEnd,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
+              projectIds
             );
             const filteredEntries = filterByAssignedProjects(entries, 'equipment.project_id');
             setProductionUpdates(Array.isArray(filteredEntries) ? filteredEntries : []);
@@ -695,7 +846,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
           
           // Refresh equipment card updates if on all-updates tab
           if (productionSubTab === 'all-updates') {
-            const projectIds = userRole === 'firm_admin' ? undefined : assignedProjectIds;
+            const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
             const allUpdates: any[] = [];
             
             if (projectIds && projectIds.length > 0) {
@@ -762,10 +913,15 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         }
       } else if (activeTab === 'documentation' && canSeeTab('documentation')) {
         try {
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+          if (!projectIds || projectIds.length === 0) {
+            setDocumentationUpdates([]);
+            return;
+          }
           const documents = await fastAPI.getAllVDCRDocuments(
             dateRangeStart, 
             dateRangeEnd,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+            projectIds
           );
           const docsArray = Array.isArray(documents) ? documents : [];
           const statusChangedDocs = docsArray.filter((doc: any) => {
@@ -778,10 +934,15 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         }
       } else if (activeTab === 'timeline' && canSeeTab('timeline')) {
         try {
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+          if (!projectIds || projectIds.length === 0) {
+            setTimelineUpdates([]);
+            return;
+          }
           const equipment = await fastAPI.getAllEquipmentNearingCompletion(
             undefined,
             undefined,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+            projectIds
           );
           const eqArray = Array.isArray(equipment) ? equipment : [];
           const withPOCddDates = eqArray.filter((eq: any) => {
@@ -806,10 +967,15 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         }
       } else if (activeTab === 'milestone' && canSeeTab('milestone')) {
         try {
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+          if (!projectIds || projectIds.length === 0) {
+            setMilestoneUpdates([]);
+            return;
+          }
           const equipment = await fastAPI.getAllEquipmentNearingCompletion(
             undefined,
             undefined,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+            projectIds
           );
           const eqArray = Array.isArray(equipment) ? equipment : [];
           const withMilestones = eqArray.filter((eq: any) => {
@@ -833,7 +999,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
     const interval = setInterval(refreshData, 30000); // Refresh every 30 seconds
     return () => clearInterval(interval);
-  }, [isExpanded, activeTab, productionSubTab, dateRangeStart, dateRangeEnd, userRole, assignedProjectIds]);
+  }, [isExpanded, activeTab, productionSubTab, dateRangeStart, dateRangeEnd, userRole, assignedProjectIds, firmProjectIds]);
 
   const formatTimeAgo = (dateString: string) => {
     try {
