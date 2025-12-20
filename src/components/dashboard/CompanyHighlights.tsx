@@ -65,7 +65,29 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
   const fetchAssignedProjects = async (userId: string) => {
     try {
       const api = (await import('@/lib/api')).default;
-      const response = await api.get(`/project_members?user_id=eq.${userId}&select=project_id`);
+      
+      // Get user email from users table (project_members uses email, not user_id)
+      let userEmail = '';
+      try {
+        const userResponse = await api.get(`/users?id=eq.${userId}&select=email`);
+        const userData = userResponse.data as any[];
+        if (userData && Array.isArray(userData) && userData.length > 0) {
+          userEmail = userData[0].email;
+        }
+      } catch (error) {
+        console.error('Error fetching user email:', error);
+        setAssignedProjectIds([]);
+        return;
+      }
+      
+      if (!userEmail) {
+        console.warn('No email found for user:', userId);
+        setAssignedProjectIds([]);
+        return;
+      }
+      
+      // Query project_members by email (table uses email, not user_id)
+      const response = await api.get(`/project_members?email=eq.${userEmail}&select=project_id`);
       const projectIds = (response.data as any[]).map((member: any) => member.project_id);
       setAssignedProjectIds([...new Set(projectIds)]); // Remove duplicates
     } catch (error) {

@@ -278,25 +278,38 @@ export const fastAPI = {
         // All other roles (project_manager, vdcr_manager, editor, viewer) see only assigned projects
         let assignedProjectIds = [];
         
-        // Check project_members table for multiple project assignments
-        // console.log('🔍 DEBUG: Fetching project assignments for user:', userId);
-        const membersResponse = await api.get(`/project_members?user_id=eq.${userId}&select=project_id`);
-        // console.log('🔍 DEBUG: Project members response:', membersResponse.data);
-        const memberProjectIds = (membersResponse.data as any[]).map((member: any) => member.project_id);
-        // console.log('🔍 DEBUG: Extracted project IDs:', memberProjectIds);
-        assignedProjectIds = [...memberProjectIds];
-        
-        // Remove duplicates
-        assignedProjectIds = [...new Set(assignedProjectIds)];
-        // console.log('🔍 DEBUG: Final assigned project IDs:', assignedProjectIds);
-        
-        if (assignedProjectIds.length > 0) {
-          // Get projects for assigned project IDs
-          const projectIdsString = assignedProjectIds.join(',');
-          const response = await api.get(`/projects?firm_id=eq.${firmId}&id=in.(${projectIdsString})&select=*&order=created_at.desc`);
-          projects = (response.data as any[]) || [];
+        // Get user email from users table to query project_members (table uses email, not user_id)
+        let userEmail = '';
+        try {
+          const userResponse = await api.get(`/users?id=eq.${userId}&select=email`);
+          if (userResponse.data && userResponse.data.length > 0) {
+            userEmail = userResponse.data[0].email;
+          }
+        } catch (error) {
+          console.error('❌ Error fetching user email:', error);
         }
-        // If no assigned projects, return empty array
+        
+        if (userEmail) {
+          // Check project_members table for multiple project assignments using email
+          // console.log('🔍 DEBUG: Fetching project assignments for user email:', userEmail);
+          const membersResponse = await api.get(`/project_members?email=eq.${userEmail}&select=project_id`);
+          // console.log('🔍 DEBUG: Project members response:', membersResponse.data);
+          const memberProjectIds = (membersResponse.data as any[]).map((member: any) => member.project_id);
+          // console.log('🔍 DEBUG: Extracted project IDs:', memberProjectIds);
+          assignedProjectIds = [...memberProjectIds];
+          
+          // Remove duplicates
+          assignedProjectIds = [...new Set(assignedProjectIds)];
+          // console.log('🔍 DEBUG: Final assigned project IDs:', assignedProjectIds);
+          
+          if (assignedProjectIds.length > 0) {
+            // Get projects for assigned project IDs (also filter by firm_id for security)
+            const projectIdsString = assignedProjectIds.join(',');
+            const response = await api.get(`/projects?firm_id=eq.${firmId}&id=in.(${projectIdsString})&select=*&order=created_at.desc`);
+            projects = (response.data as any[]) || [];
+          }
+        }
+        // If no assigned projects or no email found, return empty array
       } else {
         // Fallback: return empty array
         projects = [];
@@ -2783,10 +2796,7 @@ export const fastAPI = {
     try {
       // console.log('🔧 Assigning manager to project:', data);
       
-      // First, remove any existing assignment for this user+project+role combination
-      await api.delete(`/project_members?user_id=eq.${data.user_id}&project_id=eq.${data.project_id}&role=eq.${data.role}`);
-      
-      // Get user details
+      // Get user details first (need email for project_members table)
       const userResponse = await api.get(`/users?id=eq.${data.user_id}&select=email,full_name`);
       const user = userResponse.data[0];
       
@@ -2794,9 +2804,13 @@ export const fastAPI = {
         throw new Error('User not found');
       }
       
-      // Create new assignment in project_members
+      // First, remove any existing assignment for this user+project+role combination (use email, not user_id)
+      await api.delete(`/project_members?email=eq.${user.email}&project_id=eq.${data.project_id}&role=eq.${data.role}`).catch(() => {
+        // Ignore if no existing assignment
+      });
+      
+      // Create new assignment in project_members (table uses email, not user_id)
       const memberResponse = await api.post('/project_members', {
-        user_id: data.user_id,
         project_id: data.project_id,
         name: user.full_name,
         email: user.email,
@@ -2823,7 +2837,15 @@ export const fastAPI = {
     try {
       // console.log('🗑️ Removing manager from project:', data);
       
-      const response = await api.delete(`/project_members?user_id=eq.${data.user_id}&project_id=eq.${data.project_id}&role=eq.${data.role}`);
+      // Get user email first (project_members table uses email, not user_id)
+      const userResponse = await api.get(`/users?id=eq.${data.user_id}&select=email`);
+      const user = userResponse.data[0];
+      
+      if (!user || !user.email) {
+        throw new Error('User email not found');
+      }
+      
+      const response = await api.delete(`/project_members?email=eq.${user.email}&project_id=eq.${data.project_id}&role=eq.${data.role}`);
       
       // console.log('✅ Manager removed from project successfully');
       return response.data;
