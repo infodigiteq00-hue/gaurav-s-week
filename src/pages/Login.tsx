@@ -231,7 +231,7 @@ const Login = () => {
             .from('users')
             .select('id, role, full_name, firm_id, email, is_active')
             .eq('id', authData.user.id)
-            .maybeSingle(),
+            .maybeSingle() as unknown as Promise<any>,
           5000 // 5 second timeout (reduced from 8s)
         );
 
@@ -247,7 +247,7 @@ const Login = () => {
               .from('users')
               .select('id, role, full_name, firm_id, email, is_active')
               .eq('email', authData.user.email)
-              .maybeSingle(),
+              .maybeSingle() as unknown as Promise<any>,
             5000 // 5 second timeout
           );
 
@@ -269,7 +269,7 @@ const Login = () => {
                   }
                 ])
                 .select()
-                .single(),
+                .single() as unknown as Promise<any>,
               5000 // 5 second timeout (reduced from 8s)
             );
 
@@ -337,9 +337,11 @@ const Login = () => {
       
       // Clear cache on login to ensure fresh data (non-blocking)
       import('@/utils/cache').then(({ clearCache }) => {
-        clearCache().catch(() => {
+        try {
+          clearCache();
+        } catch (error) {
           // Non-fatal
-        });
+        }
       }).catch(() => {
         // Non-fatal
       });
