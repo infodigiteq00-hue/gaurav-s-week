@@ -50,9 +50,16 @@ interface EquipmentGridProps {
   onUserAdded?: () => void; // Callback to refresh Settings tab
   onActivityUpdate?: () => void; // Callback to refresh Activity Logs
   onViewingDetailsChange?: (isViewing: boolean) => void; // Callback to notify parent when viewing details
+  // Optional summary callback (used by StandaloneEquipmentTab to keep header counters in sync)
+  onSummaryChange?: (summary: {
+    total: number;
+    active: number;
+    dispatched: number;
+    completed: number;
+  }) => void;
 }
 
-const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetails, onViewVDCR, onUserAdded, onActivityUpdate, onViewingDetailsChange }: EquipmentGridProps) => {
+const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetails, onViewVDCR, onUserAdded, onActivityUpdate, onViewingDetailsChange, onSummaryChange }: EquipmentGridProps) => {
   const { toast } = useToast();
   const { user } = useAuth();
   const [imageIndices, setImageIndices] = useState<Record<string, number>>({});
@@ -149,14 +156,6 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
     }
   }, [viewingEquipmentId, projectId]);
 
-  // Ref to access allEquipmentTeamMembers without causing re-renders
-  const allEquipmentTeamMembersRef = useRef<Record<string, any[]>>({});
-  
-  // Keep ref in sync with state
-  useEffect(() => {
-    allEquipmentTeamMembersRef.current = allEquipmentTeamMembers;
-  }, [allEquipmentTeamMembers]);
-
   // Fetch team members for the viewing equipment
   const fetchEquipmentTeamMembers = useCallback(async () => {
     if (!viewingEquipmentId || projectId !== 'standalone') {
@@ -165,12 +164,10 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
     }
     
     // OPTIMIZATION: Check cache first - use cached data immediately if available
-    // Use ref to avoid dependency issues
-    const hasCachedData = allEquipmentTeamMembersRef.current[viewingEquipmentId] && 
-                          allEquipmentTeamMembersRef.current[viewingEquipmentId].length > 0;
+    const hasCachedData = allEquipmentTeamMembers[viewingEquipmentId] && allEquipmentTeamMembers[viewingEquipmentId].length > 0;
     if (hasCachedData) {
       devLog('⚡ Using cached team members for equipment:', viewingEquipmentId);
-      setTeamMembers(allEquipmentTeamMembersRef.current[viewingEquipmentId]);
+      setTeamMembers(allEquipmentTeamMembers[viewingEquipmentId]);
       setTeamMembersLoading(false);
       // Still fetch in background to ensure data is fresh, but don't show loading
     } else {
@@ -213,17 +210,16 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
     } catch (error) {
       devError('❌ Error fetching equipment team members:', error);
       // If we have cached data, use it instead of showing empty
-      // Use ref to read cache
       if (hasCachedData) {
         devLog('⚡ Using cached team members due to fetch error');
-        setTeamMembers(allEquipmentTeamMembersRef.current[viewingEquipmentId]);
+        setTeamMembers(allEquipmentTeamMembers[viewingEquipmentId]);
       } else {
       setTeamMembers([]);
       }
     } finally {
       setTeamMembersLoading(false);
     }
-  }, [viewingEquipmentId, projectId]); // Removed allEquipmentTeamMembers from dependencies
+  }, [viewingEquipmentId, projectId, allEquipmentTeamMembers]);
 
   // Helper function for permissions
   const getPermissionsByRole = (role: string) => {
@@ -391,17 +387,13 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
       // Team members are now fetched immediately when viewingEquipmentId changes (see useEffect above)
       // No need to fetch again here - just refresh if needed
       if (equipmentDetailsTab === 'settings' || equipmentDetailsTab === 'team') {
-        // Only refresh if we don't have cached data - use ref to avoid dependency issues
-        const hasTeamMembers = allEquipmentTeamMembers[viewingEquipmentId] && allEquipmentTeamMembers[viewingEquipmentId].length > 0;
-        if (!hasTeamMembers) {
+        // Only refresh if we don't have cached data
+        if (!allEquipmentTeamMembers[viewingEquipmentId] || allEquipmentTeamMembers[viewingEquipmentId].length === 0) {
           fetchEquipmentTeamMembers();
         }
       }
     }
-    // Intentionally exclude allEquipmentTeamMembers from dependencies to prevent infinite loop
-    // We check it inside the effect using the current value
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewingEquipmentId, projectId, equipmentDetailsTab, loadEquipmentProgressEntries, fetchEquipmentTeamMembers]);
+  }, [viewingEquipmentId, projectId, equipmentDetailsTab, loadEquipmentProgressEntries, fetchEquipmentTeamMembers, allEquipmentTeamMembers]);
 
   // Audio recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -855,6 +847,25 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
     }
   }, [equipment, projectId]);
 
+  // Keep optional summary (total/active/dispatched/completed) in sync for standalone equipment
+  useEffect(() => {
+    if (!onSummaryChange || projectId !== 'standalone') return;
+
+    const total = localEquipment.length;
+    const completed = localEquipment.filter((eq: any) => eq.status === 'completed').length;
+    // Dispatched is tracked via progressPhase, not status
+    const dispatched = localEquipment.filter((eq: any) => eq.progressPhase === 'dispatched').length;
+    // Active = Total - Dispatched (progressPhase !== 'dispatched')
+    const active = localEquipment.filter((eq: any) => eq.progressPhase !== 'dispatched').length;
+
+    onSummaryChange({
+      total,
+      active,
+      dispatched,
+      completed,
+    });
+  }, [localEquipment, projectId, onSummaryChange]);
+
   // Load project members for team assignment
   const loadProjectMembers = async () => {
     try {
@@ -1228,18 +1239,18 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
           ? `${CACHE_KEYS.EQUIPMENT}_standalone`
           : `${CACHE_KEYS.EQUIPMENT}_${projectId}`;
         
-        // Helper function to create lightweight equipment metadata (include image/audio URLs - they're just strings, very lightweight)
+        // Helper function to create lightweight equipment metadata (no images/audio/documents)
         const createLightweightEquipment = (equipment: any[]) => {
           return equipment.map((eq: any) => ({
             ...eq,
-            // Keep metadata, include URLs (lightweight strings), exclude heavy base64 data
-            progress_images: [], // Don't cache full image arrays
+            // Keep only metadata, remove heavy data
+            progress_images: [], // Don't cache image URLs - load on-demand
             progress_images_metadata: eq.progress_images_metadata?.map((img: any) => ({
               id: img.id,
               description: img.description,
               uploaded_by: img.uploaded_by,
               upload_date: img.upload_date,
-              image_url: img.image_url || img.image, // Include image URL (just a string, ~300 bytes)
+              // Don't include image_url - load on-demand
             })) || [],
             progress_entries: eq.progress_entries?.map((entry: any) => ({
               id: entry.id,
@@ -1247,27 +1258,24 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
               date: entry.date || entry.created_at,
               type: entry.type,
               created_at: entry.created_at,
-              image_url: entry.image_url || entry.image, // Include image URL if exists (just a string)
-              audio_url: entry.audio_url || entry.audio, // Include audio URL if exists (just a string)
-              audio_duration: entry.audio_duration || entry.audioDuration, // Duration is just a number
-              // Don't include audio_data (base64) - that's heavy, load on-demand
+              // Don't include audio_data - load on-demand
             })) || [],
-            documents: [], // Don't cache document files - load on-demand
-            images: [], // Don't cache image files - load on-demand
-            // Image/audio URLs are lightweight (just strings), so we cache them for faster loading
+            documents: [], // Don't cache documents - load on-demand
+            images: [], // Don't cache images - load on-demand
           }));
         };
         
         // Check cache first for lightweight metadata
         const cachedEquipment = getCache<any[]>(cacheKey);
         if (cachedEquipment !== null && Array.isArray(cachedEquipment) && cachedEquipment.length > 0) {
-          // Use cached metadata immediately, but fetch fresh data with images/audio/documents in background
+          // Use cached metadata immediately, but keep loader ON while we fetch fresh images in background.
+          // Cached equipment intentionally does NOT contain progress image URLs, so we don't want to show
+          // a misleading "No progress image" state during this window.
           const transformedCached = transformEquipmentDataCallback(cachedEquipment);
           if (!abortController.signal.aborted) {
             setLocalEquipment(transformedCached);
-            setIsLoadingProgressImages(false);
           }
-          
+
           // Fetch fresh data in background (with images/audio/documents)
           const freshEquipment = projectId === 'standalone' 
             ? await fastAPI.getStandaloneEquipment() 
@@ -1483,7 +1491,7 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
               ? freshEquipment.slice(0, 24) // Limit to 24 for standalone
               : freshEquipment;
             
-            // Create lightweight version (metadata + URLs, no base64 data)
+            // Create lightweight version (metadata only)
             const lightweight = equipmentToCache.map((eq: any) => ({
               ...eq,
               progress_images: [],
@@ -1492,7 +1500,6 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
                 description: img.description,
                 uploaded_by: img.uploaded_by,
                 upload_date: img.upload_date,
-                image_url: img.image_url || img.image, // Include image URL (just a string, ~300 bytes)
               })) || [],
               progress_entries: eq.progress_entries?.map((entry: any) => ({
                 id: entry.id,
@@ -1500,10 +1507,6 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
                 date: entry.date || entry.created_at,
                 type: entry.type,
                 created_at: entry.created_at,
-                image_url: entry.image_url || entry.image, // Include image URL if exists
-                audio_url: entry.audio_url || entry.audio, // Include audio URL if exists
-                audio_duration: entry.audio_duration || entry.audioDuration,
-                // Don't include audio_data (base64) - that's heavy
               })) || [],
               documents: [],
               images: [],
@@ -1982,10 +1985,10 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
       setLoadingStates(prev => ({ ...prev, [`delete-${equipment.id}`]: true }));
 
       try {
-        // console.log('🗑️ Deleting equipment:', equipment.id);
-
-        // Call backend API to delete equipment - use correct function based on equipment type
+        // Decide which API to call based on whether this is standalone equipment or project equipment
         const isStandalone = projectId === 'standalone';
+
+        // Call backend API to delete equipment (standalone vs project)
         if (isStandalone) {
           await fastAPI.deleteStandaloneEquipment(equipment.id);
         } else {
@@ -9020,14 +9023,10 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
                             } else {
                               // For project equipment, use projectMembers
                               assignedMembers = projectMembers.filter(member => {
-                              // Check both field name variations (snake_case from DB, camelCase from transformed)
-                              const equipmentAssignments = member.equipment_assignments || member.equipmentAssignments || [];
-                              // Only show members if they are explicitly assigned to this equipment
-                              // OR if they are assigned to "All Equipment"
-                              return Array.isArray(equipmentAssignments) &&
-                                equipmentAssignments.length > 0 &&
-                                (equipmentAssignments.includes(item.id) ||
-                                 equipmentAssignments.includes("All Equipment"));
+                              // console.log('🔍 Checking member:', member.name, 'equipment_assignments:', member.equipment_assignments);
+                              return member.equipment_assignments &&
+                                (member.equipment_assignments.includes(item.id) ||
+                                 member.equipment_assignments.includes("All Equipment"));
                             });
                             }
                             

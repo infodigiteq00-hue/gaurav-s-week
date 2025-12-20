@@ -4,7 +4,8 @@ import { activityApi } from '@/lib/activityApi';
 import axios from 'axios';
 import { Clock, User, FileText, CheckCircle, Send, Play, Pause, X, Eye, Search } from 'lucide-react';
 import { Input } from '@/components/ui/input';
-import { getCache, setCache, prefetchWithCache, CACHE_KEYS } from '@/utils/cache';
+import { prefetchWithCache, CACHE_KEYS, hasCache } from '@/utils/cache';
+// Company highlights caching removed - will be re-implemented with metadata-only caching later
 
 interface CompanyHighlightsProps {
   onSelectProject?: (projectId: string, initialTab?: string) => void;
@@ -39,41 +40,28 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [showProgressImageModal, setShowProgressImageModal] = useState<{ url: string, description?: string, uploadedBy?: string, uploadDate?: string } | null>(null);
-  const [loadingImages, setLoadingImages] = useState<Set<string>>(new Set()); // Track which images are loading
-  const [loadedImages, setLoadedImages] = useState<Set<string>>(new Set()); // Track which images have loaded
   
-  // User role and project filtering
+  // User role and project/firm scoping
   const [userRole, setUserRole] = useState<string>('');
   const [assignedProjectIds, setAssignedProjectIds] = useState<string[]>([]);
   const [firmId, setFirmId] = useState<string>('');
-  const [userId, setUserId] = useState<string>('');
+  const [firmProjectIds, setFirmProjectIds] = useState<string[]>([]);
+  const [projectIdsLoaded, setProjectIdsLoaded] = useState(false);
 
-  // Load user role and fetch assigned projects on mount
-  useEffect(() => {
-    const loadUserData = () => {
-      const role = localStorage.getItem('userRole') || '';
-      const userUserId = localStorage.getItem('userId') || '';
-      const userFirmId = localStorage.getItem('firmId') || '';
-      
-      setUserRole(role);
-      setUserId(userUserId);
-      setFirmId(userFirmId);
-      
-      // If VDCR Manager, set active tab to documentation
-      if (role === 'vdcr_manager') {
-        setActiveTab('documentation');
-      }
-      
-      // Fetch assigned project IDs if not firm_admin
-      if (role !== 'firm_admin' && userId) {
-        fetchAssignedProjects(userId);
-      }
-    };
-    
-    loadUserData();
-  }, []);
-  
-  // Fetch assigned project IDs for non-firm-admin users
+  // Fetch all project IDs for the current firm (used for firm_admin scoping and to validate memberships)
+  const fetchFirmProjects = async (firmId: string) => {
+    try {
+      const api = (await import('@/lib/api')).default;
+      const response = await api.get(`/projects?firm_id=eq.${firmId}&select=id`);
+      const projectIds = (response.data as any[]).map((project: any) => project.id).filter(Boolean);
+      setFirmProjectIds([...new Set(projectIds)]);
+    } catch (error) {
+      console.error('Error fetching firm projects for CompanyHighlights:', error);
+      setFirmProjectIds([]);
+    }
+  };
+
+  // Fetch assigned project IDs for non-firm-admin users (scoped to their firm via project memberships)
   const fetchAssignedProjects = async (userId: string) => {
     try {
       const api = (await import('@/lib/api')).default;
@@ -85,6 +73,41 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
       setAssignedProjectIds([]);
     }
   };
+
+  // Load user role and fetch assigned projects on mount
+  useEffect(() => {
+    const loadUserData = async () => {
+      const role = localStorage.getItem('userRole') || '';
+      const userId = localStorage.getItem('userId') || '';
+      const userFirmId = localStorage.getItem('firmId') || '';
+
+      setUserRole(role);
+      setFirmId(userFirmId);
+      
+      // If VDCR Manager, set active tab to documentation
+      if (role === 'vdcr_manager') {
+        setActiveTab('documentation');
+      }
+      
+      // Fetch project IDs based on role
+      if (role === 'firm_admin') {
+        if (userFirmId) {
+          // Preload all project IDs for this firm to enforce firm-level isolation
+          await fetchFirmProjects(userFirmId);
+        }
+        setProjectIdsLoaded(true);
+      } else if (userId) {
+        // Fetch assigned project IDs for non-firm-admin users
+        await fetchAssignedProjects(userId);
+        setProjectIdsLoaded(true);
+      } else {
+        // No userId, mark as loaded anyway (will show empty state)
+        setProjectIdsLoaded(true);
+      }
+    };
+    
+    loadUserData();
+  }, []);
   
   // Check if user can see a tab
   const canSeeTab = (tab: ActiveTab) => {
@@ -95,69 +118,64 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     return true;
   };
   
-  // Helper: Create lightweight metadata for milestone equipment (already lightweight, just limit to 30)
-  const createLightweightMilestones = (equipment: any[]) => {
-    return equipment.slice(0, 30).map((eq: any) => ({
-      id: eq.id,
-      tag_number: eq.tag_number,
-      type: eq.type,
-      name: eq.name,
-      next_milestone: eq.next_milestone,
-      progress: eq.progress,
-      project_id: eq.project_id,
-      projects: eq.projects ? {
-        id: eq.projects.id,
-        name: eq.projects.name,
-        status: eq.projects.status
-      } : null
-    }));
-  };
-
   // Fetch milestone updates - Equipment with next milestones
-  // NEW: Added metadata-only caching (30 latest entries)
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchMilestoneUpdates = async () => {
-      setLoading(true);
       try {
-        // Cache key for Milestone (metadata only, 30 latest)
-        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_MILESTONE}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-        
-        // Fetch with cache (metadata only, 30 latest entries)
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+        // If user has no visible projects, nothing to fetch
+        if (!projectIds || projectIds.length === 0) {
+          setMilestoneUpdates([]);
+          setLoading(false);
+          return;
+        }
+
+        // Fetch all equipment with next_milestone data and cache the raw list
+        const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_MILESTONE}_${userRole || 'none'}_${projectKeyPart}`;
+
+        // Only show loader if we don't already have cached data for this context
+        const hasCached = hasCache(cacheKey);
+        if (!hasCached) {
+          setLoading(true);
+        }
+
         const equipment = await prefetchWithCache(
           cacheKey,
-          async () => {
-            const data = await fastAPI.getAllEquipmentNearingCompletion(
-              undefined,
-              undefined,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
-            );
-            
-            const eqArray = Array.isArray(data) ? data : [];
-            // Filter equipment that has next_milestone
-            const withMilestones = eqArray.filter((eq: any) => {
-              return eq.next_milestone && eq.next_milestone.trim() !== '';
-            });
-            
-            // Sort by project name and equipment type
-            const sortedMilestones = withMilestones.sort((a: any, b: any) => {
-              const projectA = a.projects?.name || '';
-              const projectB = b.projects?.name || '';
-              if (projectA !== projectB) {
-                return projectA.localeCompare(projectB);
-              }
-              return (a.type || '').localeCompare(b.type || '');
-            });
-            
-            // Create lightweight metadata (limit to 30)
-            return createLightweightMilestones(sortedMilestones);
-          },
-          { 
-            ttl: 10 * 60 * 1000, // 10 minutes TTL
-            maxSize: 1 * 1024 * 1024 // 1MB max
+          () => fastAPI.getAllEquipmentNearingCompletion(
+            undefined,
+            undefined,
+            projectIds
+          ),
+          {
+            ttl: 30 * 1000,
           }
         );
         
-        const filteredMilestones = filterByAssignedProjects(equipment, 'project_id');
+        // Filter equipment that has next_milestone - show all equipment with next_milestone set
+        const eqArray = Array.isArray(equipment) ? equipment : [];
+        const withMilestones = eqArray.filter((eq: any) => {
+          // Show equipment that has next_milestone set (not empty/null)
+          return eq.next_milestone && eq.next_milestone.trim() !== '';
+        });
+        
+        // Sort by project name and equipment type
+        const sortedMilestones = withMilestones.sort((a: any, b: any) => {
+          const projectA = a.projects?.name || '';
+          const projectB = b.projects?.name || '';
+          if (projectA !== projectB) {
+            return projectA.localeCompare(projectB);
+          }
+          return (a.type || '').localeCompare(b.type || '');
+        });
+        
+        const filteredMilestones = filterByAssignedProjects(sortedMilestones, 'project_id');
         setMilestoneUpdates(filteredMilestones);
       } catch (error) {
         console.error('❌ Error fetching milestone updates:', error);
@@ -170,15 +188,18 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'milestone' && canSeeTab('milestone')) {
       fetchMilestoneUpdates();
     }
-  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmId, userId]);
+  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmId, firmProjectIds, projectIdsLoaded]);
   
   // Filter data by assigned projects
   const filterByAssignedProjects = (data: any[], projectIdKey: string = 'project_id') => {
-    if (userRole === 'firm_admin') {
-      return data; // Firm admin sees all data
-    }
-    if (assignedProjectIds.length === 0) {
-      return []; // No assigned projects, return empty
+    // Determine which project IDs this user is allowed to see:
+    // - firm_admin: all projects belonging to their firm (firmProjectIds)
+    // - others: only projects they are assigned to (assignedProjectIds)
+    const visibleProjectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+    if (!visibleProjectIds || visibleProjectIds.length === 0) {
+      // No visible projects for this user/firm, so no data should be shown
+      return [];
     }
     return data.filter((item: any) => {
       // Handle nested paths like 'equipment.project_id' or 'vdcr_records.project_id'
@@ -198,23 +219,17 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         itemProjectId = item[projectIdKey] || item.equipment?.[projectIdKey] || item.vdcr_records?.[projectIdKey];
       }
       
-      // If project ID is found, check if it's in assigned projects
-      return itemProjectId && assignedProjectIds.includes(itemProjectId);
+      // If project ID is found, check if it's in the allowed list for this user/firm
+      return itemProjectId && visibleProjectIds.includes(itemProjectId);
     });
   };
 
-  // Calculate date range - DEFAULT TO 7 DAYS for caching (ignore time period selector for cache)
+  // Calculate date range based on time period
   // FIX: Return primitive values (strings) instead of object to prevent infinite re-renders
   const dateRangeStart = useMemo(() => {
     const now = new Date();
     const startDate = new Date();
-    
-    // For caching: Always use 7 days (default)
-    // For UI display: Use selected time period
-    const cacheDateStart = new Date();
-    cacheDateStart.setDate(now.getDate() - 7); // Always 7 days for cache
-    
-    // UI date range (for display/filtering)
+
     if (timePeriod === 'Custom') {
       if (customDateRange.from && customDateRange.to) {
         return new Date(customDateRange.from).toISOString();
@@ -239,213 +254,106 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
     return startDate.toISOString();
   }, [timePeriod, customDateRange.from, customDateRange.to]);
-  
-  // Cache date range (always 7 days)
-  const cacheDateRangeStart = useMemo(() => {
-    const now = new Date();
-    const startDate = new Date();
-    startDate.setDate(now.getDate() - 7); // Always 7 days for cache
-    return startDate.toISOString();
-  }, []);
 
   const dateRangeEnd = useMemo(() => {
     return new Date().toISOString();
   }, []); // Only recalculate when component mounts, not on every render
 
-  // Helper: Create lightweight metadata for progress images (include image URLs - they're just strings, very lightweight)
-  const createLightweightProgressImages = (images: any[]) => {
-    return images.slice(0, 30).map((img: any) => ({
-      id: img.id,
-      description: img.description,
-      uploaded_by: img.uploaded_by,
-      upload_date: img.upload_date,
-      entry_type: img.entry_type || 'progress_image',
-      created_at: img.created_at,
-      image_url: img.image_url || img.image, // Include image URL (just a string, ~300 bytes)
-      image_description: img.image_description || img.imageDescription,
-      equipment: img.equipment ? {
-        id: img.equipment.id,
-        tag_number: img.equipment.tag_number,
-        type: img.equipment.type,
-        name: img.equipment.name,
-        project_id: img.equipment.project_id,
-        projects: img.equipment.projects ? {
-          id: img.equipment.projects.id,
-          name: img.equipment.projects.name
-        } : null
-      } : null,
-      // Image URLs are lightweight (just strings), so we cache them for faster loading
-    }));
-  };
-
-  // Helper: Create lightweight metadata for progress entries (include image URLs and audio URLs - they're just strings, very lightweight)
-  const createLightweightProgressEntries = (entries: any[]) => {
-    return entries.slice(0, 30).map((entry: any) => ({
-      id: entry.id,
-      entry_text: entry.entry_text || entry.text,
-      entry_type: entry.entry_type || entry.type,
-      created_at: entry.created_at || entry.date,
-      created_by: entry.created_by,
-      image_url: entry.image_url || entry.image, // Include image URL if exists (just a string, ~300 bytes)
-      image_description: entry.image_description || entry.imageDescription,
-      audio_url: entry.audio_url || entry.audio, // Include audio URL if exists (just a string, ~300 bytes)
-      audio_duration: entry.audio_duration || entry.audioDuration, // Duration is just a number
-      equipment: entry.equipment ? {
-        id: entry.equipment.id,
-        tag_number: entry.equipment.tag_number,
-        type: entry.equipment.type,
-        name: entry.equipment.name,
-        project_id: entry.equipment.project_id,
-        projects: entry.equipment.projects ? {
-          id: entry.equipment.projects.id,
-          name: entry.equipment.projects.name
-        } : null
-      } : null,
-      // Image/audio URLs are lightweight (just strings), so we cache them for faster loading
-      // Don't include actual audio_data (base64) - that's heavy, load on-demand
-    }));
-  };
-
   // Fetch production updates (progress images for Key Progress, progress entries for All Updates)
   // FIX: Added request cancellation and fixed state clearing
-  // NEW: Added metadata-only caching (30 latest entries, 7 days default)
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     // Create abort controller for request cancellation
     const abortController = new AbortController();
     let isMounted = true;
     
-    // Set loading immediately when effect runs (before async function)
-    if (isExpanded && activeTab === 'production' && canSeeTab('production')) {
-      setLoading(true);
-    }
-    
     const fetchProductionUpdates = async () => {
+      
       try {
         if (productionSubTab === 'key-progress') {
-          // Cache key for Key Progress (metadata only, 30 latest, 7 days)
-          const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_PRODUCTION_KEY_PROGRESS}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-          
-          // Step 1: Fetch cached metadata (instant display)
-          const cachedMetadata = await prefetchWithCache(
+          // Fetch progress image METADATA for Key Progress tab with caching (no image/audio blobs here)
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+          // If user has no visible projects, nothing to fetch
+          if (!projectIds || projectIds.length === 0) {
+            if (isMounted && !abortController.signal.aborted) {
+              setProductionUpdates([]);
+              setLoading(false);
+            }
+            return;
+          }
+
+          const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+          const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_PRODUCTION}_key_progress_${userRole || 'none'}_${timePeriod}_${projectKeyPart}`;
+
+          // Only show loader if we don't already have cached data for this context
+          const hasCached = hasCache(cacheKey);
+          if (!hasCached && isMounted && !abortController.signal.aborted) {
+            setLoading(true);
+          }
+
+          const images = await prefetchWithCache(
             cacheKey,
-            async () => {
-              const data = await fastAPI.getAllProgressImages(
-                cacheDateRangeStart, // Always use 7 days for cache
-                dateRangeEnd,
-                userRole === 'firm_admin' ? undefined : assignedProjectIds
-              );
-              // Create lightweight metadata (limit to 30, no image URLs)
-              return createLightweightProgressImages(Array.isArray(data) ? data : []);
-            },
-            { 
-              ttl: 10 * 60 * 1000, // 10 minutes TTL
-              maxSize: 1 * 1024 * 1024 // 1MB max
+            () => fastAPI.getAllProgressImagesMetadata(
+              dateRangeStart, 
+              dateRangeEnd,
+              projectIds
+            ),
+            {
+              // Short TTL (30s) for testing cache behaviour; increase later for production.
+              ttl: 30 * 1000,
             }
           );
           
-          // Step 2: Show metadata immediately (even without images)
+          // Only update state if component is still mounted and request wasn't aborted
           if (isMounted && !abortController.signal.aborted) {
-            const filteredImages = filterByAssignedProjects(cachedMetadata, 'equipment.project_id');
-            if (Array.isArray(filteredImages) && filteredImages.length > 0) {
-              setProductionUpdates(filteredImages);
-            } else if (Array.isArray(cachedMetadata) && cachedMetadata.length > 0) {
-              setProductionUpdates(cachedMetadata);
-            }
-            setLoading(false);
-          }
-          
-          // Step 3: Fetch full data with image URLs in background (non-blocking)
-          if (!abortController.signal.aborted) {
-            fastAPI.getAllProgressImages(
-              dateRangeStart, // Use actual date range for full fetch
-              dateRangeEnd,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
-            )
-              .then((fullData) => {
-                if (isMounted && !abortController.signal.aborted) {
-                  const fullImages = Array.isArray(fullData) ? fullData : [];
-                  // Limit to 30 and filter
-                  const limitedFullImages = fullImages.slice(0, 30);
-                  const filteredFullImages = filterByAssignedProjects(limitedFullImages, 'equipment.project_id');
-                  // Update with full data (including image URLs)
-                  if (Array.isArray(filteredFullImages) && filteredFullImages.length > 0) {
-                    setProductionUpdates(filteredFullImages);
-                  }
-                  // Update cache with lightweight version
-                  const lightweight = createLightweightProgressImages(limitedFullImages);
-                  setCache(cacheKey, lightweight, { 
-                    ttl: 10 * 60 * 1000,
-                    maxSize: 1 * 1024 * 1024
-                  });
-                }
-              })
-              .catch((error) => {
-                // If full fetch fails, keep showing cached metadata
-                console.warn('Background image fetch failed, keeping cached metadata:', error);
-              });
+            const filteredImages = filterByAssignedProjects(images, 'equipment.project_id');
+            setProductionUpdates(Array.isArray(filteredImages) ? filteredImages : []);
+            setLoading(false); // Only set loading to false after data is set
           }
         } else {
-          // Cache key for All Updates (metadata only, 30 latest, 7 days)
-          const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_PRODUCTION_ALL_UPDATES}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-          
-          // Step 1: Fetch cached metadata (instant display)
-          const cachedMetadata = await prefetchWithCache(
+          // All Updates: fetch progress entry METADATA with caching (no image/audio blobs here)
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+          // If user has no visible projects, nothing to fetch
+          if (!projectIds || projectIds.length === 0) {
+            if (isMounted && !abortController.signal.aborted) {
+              setProductionUpdates([]);
+              setLoading(false);
+            }
+            return;
+          }
+
+          const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+          const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_PRODUCTION}_all_updates_${userRole || 'none'}_${timePeriod}_${projectKeyPart}`;
+
+          // Only show loader if we don't already have cached data for this context
+          const hasCached = hasCache(cacheKey);
+          if (!hasCached && isMounted && !abortController.signal.aborted) {
+            setLoading(true);
+          }
+
+          const entries = await prefetchWithCache(
             cacheKey,
-            async () => {
-              const data = await fastAPI.getAllProgressEntries(
-                cacheDateRangeStart, // Always use 7 days for cache
-                dateRangeEnd,
-                userRole === 'firm_admin' ? undefined : assignedProjectIds
-              );
-              // Create lightweight metadata (limit to 30, no audio data)
-              return createLightweightProgressEntries(Array.isArray(data) ? data : []);
-            },
-            { 
-              ttl: 10 * 60 * 1000, // 10 minutes TTL
-              maxSize: 1 * 1024 * 1024 // 1MB max
+            () => fastAPI.getAllProgressEntriesMetadata(
+              dateRangeStart,
+              dateRangeEnd,
+              projectIds
+            ),
+            {
+              ttl: 30 * 1000,
             }
           );
           
-          // Step 2: Show metadata immediately (even without audio)
+          // Only update state if component is still mounted and request wasn't aborted
           if (isMounted && !abortController.signal.aborted) {
-            const filteredEntries = filterByAssignedProjects(cachedMetadata, 'equipment.project_id');
-            if (Array.isArray(filteredEntries) && filteredEntries.length > 0) {
-              setProductionUpdates(filteredEntries);
-            } else if (Array.isArray(cachedMetadata) && cachedMetadata.length > 0) {
-              setProductionUpdates(cachedMetadata);
-            }
-            setLoading(false);
-          }
-          
-          // Step 3: Fetch full data with audio in background (non-blocking)
-          if (!abortController.signal.aborted) {
-            fastAPI.getAllProgressEntries(
-              dateRangeStart, // Use actual date range for full fetch
-              dateRangeEnd,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
-            )
-              .then((fullData) => {
-                if (isMounted && !abortController.signal.aborted) {
-                  const fullEntries = Array.isArray(fullData) ? fullData : [];
-                  // Limit to 30 and filter
-                  const limitedFullEntries = fullEntries.slice(0, 30);
-                  const filteredFullEntries = filterByAssignedProjects(limitedFullEntries, 'equipment.project_id');
-                  // Update with full data (including audio)
-                  if (Array.isArray(filteredFullEntries) && filteredFullEntries.length > 0) {
-                    setProductionUpdates(filteredFullEntries);
-                  }
-                  // Update cache with lightweight version
-                  const lightweight = createLightweightProgressEntries(limitedFullEntries);
-                  setCache(cacheKey, lightweight, { 
-                    ttl: 10 * 60 * 1000,
-                    maxSize: 1 * 1024 * 1024
-                  });
-                }
-              })
-              .catch((error) => {
-                // If full fetch fails, keep showing cached metadata
-                console.warn('Background audio fetch failed, keeping cached metadata:', error);
-              });
+            const filteredEntries = filterByAssignedProjects(entries, 'equipment.project_id');
+            setProductionUpdates(Array.isArray(filteredEntries) ? filteredEntries : []);
+            setLoading(false); // Only set loading to false after data is set
           }
         }
       } catch (error: any) {
@@ -474,24 +382,28 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
       isMounted = false;
       abortController.abort();
     };
-  }, [cacheDateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds, firmId]);
+  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds, firmProjectIds, timePeriod, projectIdsLoaded]);
 
   // Fetch equipment card updates (equipment_updated activity logs)
   // NOTE: This runs separately for "All Updates" tab but doesn't affect the main loading state
   // to avoid conflicts with production updates loading
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchEquipmentCardUpdates = async () => {
       // Don't set main loading state here to avoid conflicts
       // Equipment card updates are fetched separately and merged if needed
       try {
-        const projectIds = userRole === 'firm_admin' ? undefined : assignedProjectIds;
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
         
         if (!projectIds || projectIds.length === 0) {
-          if (userRole !== 'firm_admin') {
-            setEquipmentCardUpdates([]);
-            setLoading(false);
-            return;
-          }
+          // No visible projects, so no equipment updates to show
+          setEquipmentCardUpdates([]);
+          setLoading(false);
+          return;
         }
 
         // Fetch equipment activity logs with activity_type = 'equipment_updated'
@@ -568,7 +480,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'production' && canSeeTab('production') && productionSubTab === 'all-updates') {
       fetchEquipmentCardUpdates();
     }
-  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds]);
+  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds, projectIdsLoaded]);
 
   // Audio playback function
   const playAudio = (audioData: string, entryId: string) => {
@@ -741,63 +653,54 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     return filtered;
   }, [milestoneUpdates, milestoneSearchQuery]);
 
-  // Helper: Create lightweight metadata for documentation (no document files)
-  const createLightweightDocuments = (docs: any[]) => {
-    return docs.slice(0, 30).map((doc: any) => ({
-      id: doc.id,
-      document_name: doc.document_name || doc.vdcr_records?.document_name,
-      status: doc.status || doc.vdcr_records?.status,
-      updated_at: doc.updated_at || doc.vdcr_records?.updated_at,
-      created_at: doc.created_at || doc.vdcr_records?.created_at,
-      vdcr_records: doc.vdcr_records ? {
-        id: doc.vdcr_records.id,
-        document_name: doc.vdcr_records.document_name,
-        status: doc.vdcr_records.status,
-        updated_at: doc.vdcr_records.updated_at,
-        project_id: doc.vdcr_records.project_id,
-        equipment_tag_numbers: doc.vdcr_records.equipment_tag_numbers,
-        projects: doc.vdcr_records.projects ? {
-          id: doc.vdcr_records.projects.id,
-          name: doc.vdcr_records.projects.name
-        } : null
-      } : null,
-      // Don't include document files - load on-demand
-    }));
-  };
-
-  // Fetch documentation updates - only those with status changes
-  // NEW: Added metadata-only caching (30 latest entries, 7 days default)
+  // Fetch documentation updates - only those with status changes (cached metadata)
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchDocumentationUpdates = async () => {
-      setLoading(true);
       try {
-        // Cache key for Documentation (metadata only, 30 latest, 7 days)
-        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_DOCUMENTATION}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-        
-        // Fetch with cache (metadata only, 30 latest entries)
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+        // If user has no visible projects, nothing to fetch
+        if (!projectIds || projectIds.length === 0) {
+          setDocumentationUpdates([]);
+          setLoading(false);
+          return;
+        }
+
+        // Fetch VDCR records with status changes filtered by updated_at in the selected time range,
+        // but cache the raw records for a snappier experience when switching back to this tab.
+        const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_DOCUMENTATION}_${userRole || 'none'}_${timePeriod}_${projectKeyPart}`;
+
+        // Only show loader if we don't already have cached data for this context
+        const hasCached = hasCache(cacheKey);
+        if (!hasCached) {
+          setLoading(true);
+        }
+
         const documents = await prefetchWithCache(
           cacheKey,
-          async () => {
-            const data = await fastAPI.getAllVDCRDocuments(
-              cacheDateRangeStart, // Always use 7 days for cache
-              dateRangeEnd,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
-            );
-            const docsArray = Array.isArray(data) ? data : [];
-            // Filter to only show records with valid status (not null/undefined)
-            const statusChangedDocs = docsArray.filter((doc: any) => {
-              return doc.vdcr_records?.updated_at && doc.vdcr_records?.status;
-            });
-            // Create lightweight metadata (limit to 30, no document files)
-            return createLightweightDocuments(statusChangedDocs);
-          },
-          { 
-            ttl: 10 * 60 * 1000, // 10 minutes TTL
-            maxSize: 1 * 1024 * 1024 // 1MB max
+          () => fastAPI.getAllVDCRDocuments(
+            dateRangeStart, 
+            dateRangeEnd,
+            projectIds
+          ),
+          {
+            ttl: 30 * 1000,
           }
         );
-        
-        const filteredDocs = filterByAssignedProjects(documents, 'vdcr_records.project_id');
+
+        const docsArray = Array.isArray(documents) ? documents : [];
+        // Filter to only show records with valid status (not null/undefined)
+        const statusChangedDocs = docsArray.filter((doc: any) => {
+          // Only show records that have been updated (status changes)
+          return doc.vdcr_records?.updated_at && doc.vdcr_records?.status;
+        });
+        const filteredDocs = filterByAssignedProjects(statusChangedDocs, 'vdcr_records.project_id');
         setDocumentationUpdates(filteredDocs);
       } catch (error) {
         console.error('Error fetching documentation updates:', error);
@@ -810,102 +713,106 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'documentation' && canSeeTab('documentation')) {
       fetchDocumentationUpdates();
     }
-  }, [cacheDateRangeStart, dateRangeEnd, activeTab, isExpanded, userRole, assignedProjectIds, firmId, userId]);
-
-  // Helper: Create lightweight metadata for timeline equipment (already lightweight, just limit to 30)
-  const createLightweightTimeline = (equipment: any[]) => {
-    return equipment.slice(0, 30).map((eq: any) => ({
-      id: eq.id,
-      tag_number: eq.tag_number,
-      type: eq.type,
-      name: eq.name,
-      po_cdd: eq.po_cdd,
-      daysToGo: eq.daysToGo,
-      progress: eq.progress,
-      project_id: eq.project_id,
-      projects: eq.projects ? {
-        id: eq.projects.id,
-        name: eq.projects.name,
-        status: eq.projects.status
-      } : null
-    }));
-  };
+  }, [dateRangeStart, dateRangeEnd, activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds, timePeriod, projectIdsLoaded]);
 
   // Fetch timeline updates - ALL equipment ordered by days remaining (not filtered by time period)
   // Uses po_cdd (PO-CDD) field instead of completion_date
-  // NEW: Added metadata-only caching (30 latest entries)
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchTimelineUpdates = async () => {
-      setLoading(true);
       try {
-        // Cache key for Timeline (metadata only, 30 latest)
-        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_TIMELINE}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-        
-        // Fetch with cache (metadata only, 30 latest entries)
+        const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+
+        // If user has no visible projects, nothing to fetch
+        if (!projectIds || projectIds.length === 0) {
+          setTimelineUpdates([]);
+          setTimelineUpdatesWithoutDates([]);
+          setLoading(false);
+          return;
+        }
+
+        // Fetch all equipment without date filtering, but cache the raw list
+        const projectKeyPart = projectIds ? projectIds.slice().sort().join('_') || 'none' : 'all';
+        const cacheKey = `${CACHE_KEYS.COMPANY_HIGHLIGHTS_TIMELINE}_${userRole || 'none'}_${projectKeyPart}`;
+
+        // Only show loader if we don't already have cached data for this context
+        const hasCached = hasCache(cacheKey);
+        if (!hasCached) {
+          setLoading(true);
+        }
+
         const equipment = await prefetchWithCache(
           cacheKey,
-          async () => {
-            const data = await fastAPI.getAllEquipmentNearingCompletion(
-              undefined,
-              undefined,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
-            );
-            
-            const eqArray = Array.isArray(data) ? data : [];
-            
-            // Filter out equipment from completed projects
-            const activeProjectEquipment = eqArray.filter((eq: any) => {
-              if (!eq.projects) return false;
-              const projectStatus = eq.projects.status;
-              return projectStatus && projectStatus !== 'completed' && projectStatus.toLowerCase() !== 'completed';
-            });
-            
-            // Equipment WITH PO-CDD dates
-            const withPOCddDates = activeProjectEquipment.filter((eq: any) => {
-              if (eq.projects && (eq.projects.status === 'completed' || eq.projects.status?.toLowerCase() === 'completed')) {
-                return false;
-              }
-              return eq.po_cdd && eq.po_cdd !== 'To be scheduled' && eq.po_cdd.trim() !== '';
-            });
-            const withDaysToGo = withPOCddDates.map((eq: any) => {
-              const poCddDate = new Date(eq.po_cdd);
-              const today = new Date();
-              today.setHours(0, 0, 0, 0);
-              poCddDate.setHours(0, 0, 0, 0);
-              const diffTime = poCddDate.getTime() - today.getTime();
-              const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-              return { ...eq, daysToGo: diffDays };
-            }).sort((a: any, b: any) => a.daysToGo - b.daysToGo);
-            
-            // Equipment WITHOUT PO-CDD dates
-            const withoutPOCddDates = activeProjectEquipment.filter((eq: any) => {
-              if (eq.projects && (eq.projects.status === 'completed' || eq.projects.status?.toLowerCase() === 'completed')) {
-                return false;
-              }
-              return !eq.po_cdd || eq.po_cdd === 'To be scheduled' || eq.po_cdd.trim() === '';
-            }).sort((a: any, b: any) => {
-              const aName = (a.type || a.name || '').toLowerCase();
-              const bName = (b.type || b.name || '').toLowerCase();
-              return aName.localeCompare(bName);
-            });
-            
-            // Create lightweight metadata (limit to 30 each)
-            return {
-              withDates: createLightweightTimeline(withDaysToGo),
-              withoutDates: createLightweightTimeline(withoutPOCddDates)
-            };
-          },
-          { 
-            ttl: 10 * 60 * 1000, // 10 minutes TTL
-            maxSize: 1 * 1024 * 1024 // 1MB max
+          () => fastAPI.getAllEquipmentNearingCompletion(
+            undefined,
+            undefined,
+            projectIds
+          ),
+          {
+            ttl: 30 * 1000,
           }
         );
         
-        // Apply project assignment filtering
-        const filteredWithDates = filterByAssignedProjects(equipment.withDates || [], 'project_id').filter((eq: any) => {
+        // Separate equipment into two groups: with PO-CDD dates and without
+        const eqArray = Array.isArray(equipment) ? equipment : [];
+        
+        // Filter out equipment from completed projects first - more robust check
+        const activeProjectEquipment = eqArray.filter((eq: any) => {
+          // Check if project exists and is not completed
+          if (!eq.projects) return false;
+          const projectStatus = eq.projects.status;
+          // Only include if status exists and is NOT 'completed'
+          return projectStatus && projectStatus !== 'completed' && projectStatus.toLowerCase() !== 'completed';
+        });
+        
+        // Equipment WITH PO-CDD dates
+        const withPOCddDates = activeProjectEquipment.filter((eq: any) => {
+          // Double-check project status is not completed
+          if (eq.projects && (eq.projects.status === 'completed' || eq.projects.status?.toLowerCase() === 'completed')) {
+            return false;
+          }
+          // Filter out null, empty, or "To be scheduled" values
+          return eq.po_cdd && eq.po_cdd !== 'To be scheduled' && eq.po_cdd.trim() !== '';
+        });
+        const withDaysToGo = withPOCddDates.map((eq: any) => {
+            const poCddDate = new Date(eq.po_cdd);
+            const today = new Date();
+            today.setHours(0, 0, 0, 0); // Reset time to start of day for accurate day calculation
+            poCddDate.setHours(0, 0, 0, 0);
+            const diffTime = poCddDate.getTime() - today.getTime();
+            const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+            return { ...eq, daysToGo: diffDays };
+          })
+          .sort((a: any, b: any) => {
+            // Sort by daysToGo ascending (earliest completion first)
+            // Negative days (overdue) come first, then positive days
+            return a.daysToGo - b.daysToGo;
+          });
+        
+        // Equipment WITHOUT PO-CDD dates
+        const withoutPOCddDates = activeProjectEquipment.filter((eq: any) => {
+          // Double-check project status is not completed
+          if (eq.projects && (eq.projects.status === 'completed' || eq.projects.status?.toLowerCase() === 'completed')) {
+            return false;
+          }
+          // Equipment that doesn't have a valid PO-CDD date
+          return !eq.po_cdd || eq.po_cdd === 'To be scheduled' || eq.po_cdd.trim() === '';
+        }).sort((a: any, b: any) => {
+          // Sort by equipment type or tag number
+          const aName = (a.type || a.name || '').toLowerCase();
+          const bName = (b.type || b.name || '').toLowerCase();
+          return aName.localeCompare(bName);
+        });
+        
+        // Apply project assignment filtering, but ensure completed projects are still excluded
+        const filteredWithDates = filterByAssignedProjects(withDaysToGo, 'project_id').filter((eq: any) => {
           return eq.projects && eq.projects.status !== 'completed' && eq.projects.status?.toLowerCase() !== 'completed';
         });
-        const filteredWithoutDates = filterByAssignedProjects(equipment.withoutDates || [], 'project_id').filter((eq: any) => {
+        const filteredWithoutDates = filterByAssignedProjects(withoutPOCddDates, 'project_id').filter((eq: any) => {
           return eq.projects && eq.projects.status !== 'completed' && eq.projects.status?.toLowerCase() !== 'completed';
         });
         
@@ -922,7 +829,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'timeline' && canSeeTab('timeline')) {
       fetchTimelineUpdates();
     }
-  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmId, userId]);
+  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds, projectIdsLoaded]);
 
   // Clear search queries when switching tabs
   useEffect(() => {
@@ -934,27 +841,37 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
   // Auto-refresh data every 30 seconds
   useEffect(() => {
-    if (!isExpanded) return;
+    if (!isExpanded || !projectIdsLoaded) return;
 
     const refreshData = async () => {
       if (activeTab === 'production' && canSeeTab('production')) {
         try {
           // CRITICAL FIX: Check which subtab is active and fetch the correct data type
           if (productionSubTab === 'key-progress') {
-            // Fetch progress images for Key Progress tab
-            const images = await fastAPI.getAllProgressImages(
+            // Refresh progress image METADATA for Key Progress tab
+            const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+            if (!projectIds || projectIds.length === 0) {
+              setProductionUpdates([]);
+              return;
+            }
+            const images = await fastAPI.getAllProgressImagesMetadata(
               dateRangeStart, 
               dateRangeEnd,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
+              projectIds
             );
             const filteredImages = filterByAssignedProjects(images, 'equipment.project_id');
             setProductionUpdates(Array.isArray(filteredImages) ? filteredImages : []);
           } else {
             // Fetch progress entries for All Updates tab
+            const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+            if (!projectIds || projectIds.length === 0) {
+              setProductionUpdates([]);
+              return;
+            }
             const entries = await fastAPI.getAllProgressEntries(
               dateRangeStart, 
               dateRangeEnd,
-              userRole === 'firm_admin' ? undefined : assignedProjectIds
+              projectIds
             );
             const filteredEntries = filterByAssignedProjects(entries, 'equipment.project_id');
             setProductionUpdates(Array.isArray(filteredEntries) ? filteredEntries : []);
@@ -962,7 +879,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
           
           // Refresh equipment card updates if on all-updates tab
           if (productionSubTab === 'all-updates') {
-            const projectIds = userRole === 'firm_admin' ? undefined : assignedProjectIds;
+            const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
             const allUpdates: any[] = [];
             
             if (projectIds && projectIds.length > 0) {
@@ -1029,10 +946,15 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         }
       } else if (activeTab === 'documentation' && canSeeTab('documentation')) {
         try {
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+          if (!projectIds || projectIds.length === 0) {
+            setDocumentationUpdates([]);
+            return;
+          }
           const documents = await fastAPI.getAllVDCRDocuments(
             dateRangeStart, 
             dateRangeEnd,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+            projectIds
           );
           const docsArray = Array.isArray(documents) ? documents : [];
           const statusChangedDocs = docsArray.filter((doc: any) => {
@@ -1045,10 +967,15 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         }
       } else if (activeTab === 'timeline' && canSeeTab('timeline')) {
         try {
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+          if (!projectIds || projectIds.length === 0) {
+            setTimelineUpdates([]);
+            return;
+          }
           const equipment = await fastAPI.getAllEquipmentNearingCompletion(
             undefined,
             undefined,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+            projectIds
           );
           const eqArray = Array.isArray(equipment) ? equipment : [];
           const withPOCddDates = eqArray.filter((eq: any) => {
@@ -1073,10 +1000,15 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
         }
       } else if (activeTab === 'milestone' && canSeeTab('milestone')) {
         try {
+          const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
+          if (!projectIds || projectIds.length === 0) {
+            setMilestoneUpdates([]);
+            return;
+          }
           const equipment = await fastAPI.getAllEquipmentNearingCompletion(
             undefined,
             undefined,
-            userRole === 'firm_admin' ? undefined : assignedProjectIds
+            projectIds
           );
           const eqArray = Array.isArray(equipment) ? equipment : [];
           const withMilestones = eqArray.filter((eq: any) => {
@@ -1100,7 +1032,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
     const interval = setInterval(refreshData, 30000); // Refresh every 30 seconds
     return () => clearInterval(interval);
-  }, [isExpanded, activeTab, productionSubTab, dateRangeStart, dateRangeEnd, userRole, assignedProjectIds]);
+  }, [isExpanded, activeTab, productionSubTab, dateRangeStart, dateRangeEnd, userRole, assignedProjectIds, firmProjectIds, projectIdsLoaded]);
 
   const formatTimeAgo = (dateString: string) => {
     try {
@@ -1395,65 +1327,29 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
                             entry.equipment?.project_id ? 'cursor-pointer' : ''
                           }`}
                         >
-                          {/* Thumbnail with Loading State */}
-                          {/* Show image/placeholder for: entries with images, progress_image entries, or entries in All Updates that might have images */}
-                          {(entry.image_url || entry.image || entry.entry_type === 'progress_image' || (productionSubTab === 'all-updates' && !entry.audio_data && !entry.audio && !entry.image_url && !entry.image)) && (
+                          {/* Thumbnail */}
+                          {(entry.image_url || entry.image) && (
                             <div 
                               className="flex-shrink-0 cursor-pointer group relative"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                if (entry.image_url || entry.image) {
-                                  setShowProgressImageModal({
-                                    url: entry.image_url || entry.image,
-                                    description: entry.image_description || entry.imageDescription,
-                                    uploadedBy: entry.created_by_user?.full_name || entry.uploaded_by || entry.created_by || 'Unknown User',
-                                    uploadDate: entry.created_at || entry.uploadDate || entry.upload_date
-                                  });
-                                }
+                                setShowProgressImageModal({
+                                  url: entry.image_url || entry.image,
+                                  description: entry.image_description || entry.imageDescription,
+                                  uploadedBy: entry.created_by_user?.full_name || entry.uploaded_by || entry.created_by || 'Unknown User',
+                                  uploadDate: entry.created_at || entry.uploadDate || entry.upload_date
+                                });
                               }}
                             >
-                              {entry.image_url || entry.image ? (
-                                // Image is available - show it
-                                <>
-                                  <img
-                                    src={entry.image_url || entry.image}
-                                    alt="Progress"
-                                    className="w-12 h-12 xs:w-14 xs:h-14 sm:w-16 sm:h-16 md:w-20 md:h-20 object-cover rounded-md sm:rounded-lg border border-gray-200 hover:opacity-80 transition-opacity"
-                                    onLoad={() => {
-                                      const imageId = entry.id;
-                                      setLoadedImages(prev => new Set(prev).add(imageId));
-                                      setLoadingImages(prev => {
-                                        const next = new Set(prev);
-                                        next.delete(imageId);
-                                        return next;
-                                      });
-                                    }}
-                                    onError={() => {
-                                      const imageId = entry.id;
-                                      setLoadingImages(prev => {
-                                        const next = new Set(prev);
-                                        next.delete(imageId);
-                                        return next;
-                                      });
-                                    }}
-                                  />
-                                  {/* Eye Icon Overlay - Visual indicator */}
-                                  <div className="absolute inset-0 flex items-center justify-center bg-black bg-opacity-0 group-hover:bg-opacity-30 rounded-md sm:rounded-lg transition-all opacity-0 group-hover:opacity-100 pointer-events-none">
-                                    <Eye className="w-3 h-3 xs:w-3.5 xs:h-3.5 sm:w-4 sm:h-4 text-white" />
-                                  </div>
-                                </>
-                              ) : (
-                                // Image is loading - show placeholder with animation
-                                <div className="w-12 h-12 xs:w-14 xs:h-14 sm:w-16 sm:h-16 md:w-20 md:h-20 rounded-md sm:rounded-lg border border-gray-200 bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center relative overflow-hidden">
-                                  {/* Shimmer animation */}
-                                  <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer"></div>
-                                  {/* Loading spinner */}
-                                  <div className="relative z-10 flex flex-col items-center justify-center">
-                                    <div className="w-4 h-4 xs:w-5 xs:h-5 sm:w-6 sm:h-6 border-2 border-gray-300 border-t-blue-500 rounded-full animate-spin"></div>
-                                    <span className="text-[8px] xs:text-[9px] sm:text-[10px] text-gray-500 mt-1">Loading</span>
-                                  </div>
-                                </div>
-                              )}
+                              <img
+                                src={entry.image_url || entry.image}
+                                alt="Progress"
+                                className="w-12 h-12 xs:w-14 xs:h-14 sm:w-16 sm:h-16 md:w-20 md:h-20 object-cover rounded-md sm:rounded-lg border border-gray-200 hover:opacity-80 transition-opacity"
+                              />
+                              {/* Eye Icon Overlay - Visual indicator */}
+                              <div className="absolute inset-0 flex items-center justify-center bg-black bg-opacity-0 group-hover:bg-opacity-30 rounded-md sm:rounded-lg transition-all opacity-0 group-hover:opacity-100 pointer-events-none">
+                                <Eye className="w-3 h-3 xs:w-3.5 xs:h-3.5 sm:w-4 sm:h-4 text-white" />
+                              </div>
                             </div>
                           )}
                           
@@ -1494,42 +1390,25 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
                           {/* Audio and Status */}
                           <div className="flex flex-col items-end gap-1.5 sm:gap-2 flex-shrink-0">
-                            {/* Audio Player with Loading State */}
-                            {/* Only show audio UI if entry actually has audio (audio_data, audio, or audio_url from cache) */}
-                            {(entry.audio_data || entry.audio || entry.audio_url) && (
-                              <>
-                                {entry.audio_data || entry.audio ? (
-                                  // Audio is available - show play button
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      playAudio(entry.audio_data || entry.audio, entry.id);
-                                    }}
-                                    className="flex items-center gap-1 xs:gap-1.5 px-1.5 xs:px-2 py-0.5 xs:py-1 sm:px-2.5 sm:py-1 bg-green-50 hover:bg-green-100 rounded-md sm:rounded-lg border border-green-200 transition-colors"
-                                    title={playingAudioId === entry.id ? "Pause audio" : "Play audio"}
-                                  >
-                                    {playingAudioId === entry.id ? (
-                                      <Pause className="w-2.5 h-2.5 xs:w-3 xs:h-3 sm:w-3.5 sm:h-3.5 text-green-700" />
-                                    ) : (
-                                      <Play className="w-2.5 h-2.5 xs:w-3 xs:h-3 sm:w-3.5 sm:h-3.5 text-green-700 ml-0.5" />
-                                    )}
-                                    <span className="text-[9px] xs:text-[10px] sm:text-xs font-medium text-green-700">
-                                      {formatDuration(entry.audio_duration || entry.audioDuration)}
-                                    </span>
-                                  </button>
-                                ) : entry.audio_url ? (
-                                  // Audio URL exists but audio data not loaded yet - show loading placeholder
-                                  <div className="flex items-center gap-1 xs:gap-1.5 px-1.5 xs:px-2 py-0.5 xs:py-1 sm:px-2.5 sm:py-1 bg-gray-50 rounded-md sm:rounded-lg border border-gray-200 relative overflow-hidden">
-                                    {/* Shimmer animation */}
-                                    <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer"></div>
-                                    {/* Loading spinner and text */}
-                                    <div className="relative z-10 flex items-center gap-1 xs:gap-1.5">
-                                      <div className="w-2.5 h-2.5 xs:w-3 xs:h-3 sm:w-3.5 sm:h-3.5 border-2 border-gray-300 border-t-green-500 rounded-full animate-spin"></div>
-                                      <span className="text-[9px] xs:text-[10px] sm:text-xs font-medium text-gray-600">Loading...</span>
-                                    </div>
-                                  </div>
-                                ) : null}
-                              </>
+                            {/* Audio Player */}
+                            {(entry.audio_data || entry.audio) && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playAudio(entry.audio_data || entry.audio, entry.id);
+                                }}
+                                className="flex items-center gap-1 xs:gap-1.5 px-1.5 xs:px-2 py-0.5 xs:py-1 sm:px-2.5 sm:py-1 bg-green-50 hover:bg-green-100 rounded-md sm:rounded-lg border border-green-200 transition-colors"
+                                title={playingAudioId === entry.id ? "Pause audio" : "Play audio"}
+                              >
+                                {playingAudioId === entry.id ? (
+                                  <Pause className="w-2.5 h-2.5 xs:w-3 xs:h-3 sm:w-3.5 sm:h-3.5 text-green-700" />
+                                ) : (
+                                  <Play className="w-2.5 h-2.5 xs:w-3 xs:h-3 sm:w-3.5 sm:h-3.5 text-green-700 ml-0.5" />
+                                )}
+                                <span className="text-[9px] xs:text-[10px] sm:text-xs font-medium text-green-700">
+                                  {formatDuration(entry.audio_duration || entry.audioDuration)}
+                                </span>
+                              </button>
                             )}
                             {/* Status Badge */}
                             <span className="inline-flex items-center px-1.5 xs:px-2 sm:px-2.5 md:px-3 py-0.5 rounded-full text-[9px] xs:text-[10px] sm:text-xs md:text-sm font-medium bg-green-100 text-green-800 border border-green-200">
@@ -2019,31 +1898,4 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 };
 
 export default CompanyHighlights;
-
-// Add shimmer animation styles (if not in global CSS)
-// This can be added to your global CSS file or Tailwind config
-const shimmerStyles = `
-  @keyframes shimmer {
-    0% {
-      transform: translateX(-100%);
-    }
-    100% {
-      transform: translateX(100%);
-    }
-  }
-  .animate-shimmer {
-    animation: shimmer 2s infinite;
-  }
-`;
-
-// Inject styles if not already present
-if (typeof document !== 'undefined') {
-  const styleId = 'company-highlights-shimmer';
-  if (!document.getElementById(styleId)) {
-    const style = document.createElement('style');
-    style.id = styleId;
-    style.textContent = shimmerStyles;
-    document.head.appendChild(style);
-  }
-}
 

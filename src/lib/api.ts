@@ -451,26 +451,6 @@ export const fastAPI = {
         }
       }
       
-      // Delete equipment progress entries
-      // console.log('🗑️ Deleting equipment progress entries...');
-      for (const eq of (equipment as any[])) {
-        try {
-          await api.delete(`/equipment_progress_entries?equipment_id=eq.${eq.id}`);
-        } catch (error) {
-          console.log('⚠️ No progress entries to delete for equipment:', eq.id);
-        }
-      }
-      
-      // Delete equipment team positions
-      // console.log('🗑️ Deleting equipment team positions...');
-      for (const eq of (equipment as any[])) {
-        try {
-          await api.delete(`/equipment_team_positions?equipment_id=eq.${eq.id}`);
-        } catch (error) {
-          console.log('⚠️ No team positions to delete for equipment:', eq.id);
-        }
-      }
-      
       // Now delete equipment
       // console.log('🗑️ Deleting related equipment...');
       try {
@@ -1244,44 +1224,52 @@ export const fastAPI = {
   }
 },
 
-  // Delete equipment
+  // Delete equipment (with manual cascade for related records)
   async deleteEquipment(id: string) {
     try {
       // Get equipment details before deletion for logging
       const equipmentResponse = await api.get(`/equipment?id=eq.${id}&select=project_id,type,tag_number`);
-      const equipment = equipmentResponse.data?.[0];
-      
-      // Delete equipment documents first (they reference equipment)
-      try {
-        await api.delete(`/equipment_documents?equipment_id=eq.${id}`);
-      } catch (error) {
-        console.log('⚠️ No equipment documents to delete for equipment:', id);
-      }
-      
-      // Delete equipment progress images
-      try {
-        await api.delete(`/equipment_progress_images?equipment_id=eq.${id}`);
-      } catch (error) {
-        console.log('⚠️ No progress images to delete for equipment:', id);
-      }
-      
-      // Delete equipment progress entries
+      const equipment = Array.isArray(equipmentResponse.data) ? equipmentResponse.data[0] : equipmentResponse.data?.[0];
+
+      // Manually delete dependent records to satisfy foreign key constraints
+      // 1. Progress entries
       try {
         await api.delete(`/equipment_progress_entries?equipment_id=eq.${id}`);
       } catch (error) {
-        console.log('⚠️ No progress entries to delete for equipment:', id);
+        console.warn('⚠️ No progress entries to delete for equipment:', id, error?.response?.data || '');
       }
-      
-      // Delete equipment team positions
+
+      // 2. Progress images
+      try {
+        await api.delete(`/equipment_progress_images?equipment_id=eq.${id}`);
+      } catch (error) {
+        console.warn('⚠️ No progress images to delete for equipment:', id, error?.response?.data || '');
+      }
+
+      // 3. Documents
+      try {
+        await api.delete(`/equipment_documents?equipment_id=eq.${id}`);
+      } catch (error) {
+        console.warn('⚠️ No equipment documents to delete for equipment:', id, error?.response?.data || '');
+      }
+
+      // 4. Team positions
       try {
         await api.delete(`/equipment_team_positions?equipment_id=eq.${id}`);
       } catch (error) {
-        console.log('⚠️ No team positions to delete for equipment:', id);
+        console.warn('⚠️ No team positions to delete for equipment:', id, error?.response?.data || '');
       }
-      
-      // Now delete the equipment
+
+      // 5. Activity logs
+      try {
+        await api.delete(`/equipment_activity_logs?equipment_id=eq.${id}`);
+      } catch (error) {
+        console.warn('⚠️ No activity logs to delete for equipment:', id, error?.response?.data || '');
+      }
+
+      // Finally, delete the equipment row itself
       const response = await api.delete(`/equipment?id=eq.${id}`);
-      
+
       // Log equipment deletion
       if (equipment) {
         await logEquipmentDeleted(
@@ -1291,10 +1279,11 @@ export const fastAPI = {
           equipment.tag_number
         );
       }
-      
+
       return response.data;
     } catch (error) {
       console.error('❌ Error deleting equipment:', error);
+      console.error('❌ Error response data:', (error as any)?.response?.data);
       throw error;
     }
   },
@@ -1964,6 +1953,31 @@ export const fastAPI = {
       // CRITICAL FIX: Simplified query - removed complex nested joins that cause timeouts
       // Fetch only essential fields first, then fetch related data separately
       // Support pagination with limit and offset
+      // IMPORTANT: If projectIds are provided, first resolve the allowed equipment IDs for those projects
+      // and restrict the progress entries query to those equipment_ids. This avoids loading entries for
+      // projects the user cannot see, without re-introducing heavy joins.
+      let allowedEquipmentIds: string[] | null = null;
+      if (projectIds && projectIds.length > 0) {
+        try {
+          const projectIdsString = projectIds.join(',');
+          const equipmentForProjects = await api.get(
+            `/equipment?project_id=in.(${projectIdsString})&select=id,project_id&limit=10000`,
+            { timeout: 15000 }
+          );
+          const eqArray = Array.isArray(equipmentForProjects.data) ? equipmentForProjects.data : [];
+          allowedEquipmentIds = [...new Set(eqArray.map((eq: any) => eq.id).filter(Boolean))];
+          
+          // If there is no equipment for these projects, there can be no progress entries
+          if (allowedEquipmentIds.length === 0) {
+            return [];
+          }
+        } catch (equipmentFilterError) {
+          console.warn('⚠️ Error resolving equipment IDs for project filter in getAllProgressEntries (non-fatal):', equipmentFilterError);
+          // Fallback: behave as before without equipment_id filter
+          allowedEquipmentIds = null;
+        }
+      }
+
       const pageLimit = limit || 200; // Default 200, but can be overridden for pagination
       const pageOffset = offset || 0;
       let url = `/equipment_progress_entries?select=id,equipment_id,entry_text,entry_type,created_at,created_by,audio_data,audio_duration,image_url,image_description&order=created_at.desc&limit=${pageLimit}&offset=${pageOffset}`;
@@ -1972,6 +1986,10 @@ export const fastAPI = {
       }
       if (endDate) {
         url += `&created_at=lte.${endDate}`;
+      }
+      if (allowedEquipmentIds && allowedEquipmentIds.length > 0) {
+        const eqIdsString = allowedEquipmentIds.join(',');
+        url += `&equipment_id=in.(${eqIdsString})`;
       }
       
       // PERFORMANCE: Add timeout handling and retry logic (same as getAllProgressImages)
@@ -2097,6 +2115,156 @@ export const fastAPI = {
     }
   },
 
+  // Get all progress entries METADATA ONLY (no image/audio blobs) for Company Highlights - All Updates
+  // Optimized for fast initial load; can be combined with a separate heavy-data loader if needed.
+  async getAllProgressEntriesMetadata(startDate?: string, endDate?: string, projectIds?: string[], limit?: number, offset?: number) {
+    try {
+      // Resolve allowed equipment IDs for the provided projects (if any)
+      let allowedEquipmentIds: string[] | null = null;
+      if (projectIds && projectIds.length > 0) {
+        try {
+          const projectIdsString = projectIds.join(',');
+          const equipmentForProjects = await api.get(
+            `/equipment?project_id=in.(${projectIdsString})&select=id,project_id&limit=10000`,
+            { timeout: 15000 }
+          );
+          const eqArray = Array.isArray(equipmentForProjects.data) ? equipmentForProjects.data : [];
+          allowedEquipmentIds = [...new Set(eqArray.map((eq: any) => eq.id).filter(Boolean))];
+
+          // If there is no equipment for these projects, there can be no progress entries
+          if (allowedEquipmentIds.length === 0) {
+            return [];
+          }
+        } catch (equipmentFilterError) {
+          console.warn('⚠️ Error resolving equipment IDs for project filter in getAllProgressEntriesMetadata (non-fatal):', equipmentFilterError);
+          allowedEquipmentIds = null; // Fallback: no equipment_id filter
+        }
+      }
+
+      const pageLimit = limit || 200;
+      const pageOffset = offset || 0;
+      // NOTE: We intentionally do NOT select image_url or audio_data here to keep payload light.
+      let url = `/equipment_progress_entries?select=id,equipment_id,entry_text,entry_type,created_at,created_by&order=created_at.desc&limit=${pageLimit}&offset=${pageOffset}`;
+      if (startDate) {
+        url += `&created_at=gte.${startDate}`;
+      }
+      if (endDate) {
+        url += `&created_at=lte.${endDate}`;
+      }
+      if (allowedEquipmentIds && allowedEquipmentIds.length > 0) {
+        const eqIdsString = allowedEquipmentIds.join(',');
+        url += `&equipment_id=in.(${eqIdsString})`;
+      }
+
+      // Basic metadata fetch with retries on timeout
+      let response;
+      let retries = 0;
+      const maxRetries = 2;
+      while (retries <= maxRetries) {
+        try {
+          response = await api.get(url, { timeout: 20000 });
+          break;
+        } catch (error: any) {
+          if (error?.code === 'ECONNABORTED' || error?.response?.data?.code === '57014' || error?.response?.status === 500) {
+            retries++;
+            if (retries > maxRetries) {
+              console.error('❌ Error fetching progress entries metadata: Query timeout after retries', error);
+              return [];
+            }
+            await new Promise(resolve => setTimeout(resolve, 1000 * retries));
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      const entries = Array.isArray(response?.data) ? response.data : [];
+
+      // Attach equipment and project metadata (same pattern as full entries API, but metadata-only)
+      if (entries.length > 0) {
+        const equipmentIds = [...new Set(entries.map((entry: any) => entry.equipment_id).filter(Boolean))];
+
+        const equipmentMap: Record<string, any> = {};
+        const batchSize = 15;
+        for (let i = 0; i < equipmentIds.length; i += batchSize) {
+          const batch = equipmentIds.slice(i, i + batchSize);
+          try {
+            const equipmentResponse = await api.get(
+              `/equipment?id=in.(${batch.join(',')})&select=id,tag_number,type,name,project_id&limit=${batchSize}`,
+              { timeout: 15000 }
+            ).catch(() => ({ data: [] }));
+
+            (equipmentResponse.data || []).forEach((eq: any) => {
+              equipmentMap[eq.id] = eq;
+            });
+          } catch (error) {
+            console.warn('⚠️ Error fetching equipment batch for metadata (non-fatal):', error);
+          }
+        }
+
+        const projectIdsForEq = [...new Set(Object.values(equipmentMap).map((eq: any) => eq.project_id).filter(Boolean))];
+        const projectMap: Record<string, any> = {};
+        if (projectIdsForEq.length > 0) {
+          try {
+            const projectResponse = await api.get(
+              `/projects?id=in.(${projectIdsForEq.join(',')})&select=id,name&limit=100`,
+              { timeout: 10000 }
+            ).catch(() => ({ data: [] }));
+
+            (projectResponse.data || []).forEach((proj: any) => {
+              projectMap[proj.id] = proj;
+            });
+          } catch (error) {
+            console.warn('⚠️ Error fetching projects for metadata (non-fatal):', error);
+          }
+        }
+
+        entries.forEach((entry: any) => {
+          if (entry.equipment_id) {
+            const equipment = equipmentMap[entry.equipment_id];
+            entry.equipment = equipment ? {
+              ...equipment,
+              projects: equipment.project_id ? projectMap[equipment.project_id] : null
+            } : {
+              id: entry.equipment_id,
+              tag_number: 'Unknown',
+              type: 'Equipment',
+              project_id: null
+            };
+          } else {
+            entry.equipment = null;
+          }
+        });
+      }
+
+      // Fetch user metadata for created_by
+      const userIds = [...new Set(entries.map((entry: any) => entry.created_by).filter(Boolean))];
+      let usersMap: Record<string, any> = {};
+      if (userIds.length > 0) {
+        try {
+          const usersResponse = await api.get(`/users?id=in.(${userIds.join(',')})&select=id,full_name,email`, { timeout: 10000 });
+          const users = Array.isArray(usersResponse.data) ? usersResponse.data : [];
+          usersMap = users.reduce((acc: any, user: any) => {
+            acc[user.id] = { full_name: user.full_name, email: user.email };
+            return acc;
+          }, {});
+        } catch (userError) {
+          console.warn('⚠️ Could not fetch user data for metadata:', userError);
+        }
+      }
+
+      // Merge user data into entries and add entry_type for filtering
+      return entries.map((entry: any) => ({
+        ...entry,
+        created_by_user: entry.created_by ? usersMap[entry.created_by] || null : null,
+        entry_type: entry.entry_type || 'progress_entry'
+      }));
+    } catch (error: any) {
+      console.error('❌ Error fetching progress entries metadata:', error);
+      return [];
+    }
+  },
+
   // Get all progress images (for company highlights - Key Progress section)
   // PERFORMANCE: Simplified query to prevent statement timeouts
   async getAllProgressImages(startDate?: string, endDate?: string, projectIds?: string[], limit?: number, offset?: number) {
@@ -2104,6 +2272,31 @@ export const fastAPI = {
       // CRITICAL FIX: Simplified query - removed complex nested joins that cause timeouts
       // Fetch only essential fields first, then fetch related data separately if needed
       // Support pagination with limit and offset
+      // IMPORTANT: If projectIds are provided, first resolve the allowed equipment IDs for those projects
+      // and restrict the progress images query to those equipment_ids. This avoids loading images for
+      // projects the user cannot see, without re-introducing heavy joins.
+      let allowedEquipmentIds: string[] | null = null;
+      if (projectIds && projectIds.length > 0) {
+        try {
+          const projectIdsString = projectIds.join(',');
+          const equipmentForProjects = await api.get(
+            `/equipment?project_id=in.(${projectIdsString})&select=id,project_id&limit=10000`,
+            { timeout: 15000 }
+          );
+          const eqArray = Array.isArray(equipmentForProjects.data) ? equipmentForProjects.data : [];
+          allowedEquipmentIds = [...new Set(eqArray.map((eq: any) => eq.id).filter(Boolean))];
+          
+          // If there is no equipment for these projects, there can be no progress images
+          if (allowedEquipmentIds.length === 0) {
+            return [];
+          }
+        } catch (equipmentFilterError) {
+          console.warn('⚠️ Error resolving equipment IDs for project filter in getAllProgressImages (non-fatal):', equipmentFilterError);
+          // Fallback: behave as before without equipment_id filter
+          allowedEquipmentIds = null;
+        }
+      }
+
       const pageLimit = limit || 200; // Default 200, but can be overridden for pagination
       const pageOffset = offset || 0;
       let url = `/equipment_progress_images?select=id,equipment_id,image_url,description,uploaded_by,upload_date,created_at,audio_data,audio_duration&order=created_at.desc&limit=${pageLimit}&offset=${pageOffset}`;
@@ -2112,6 +2305,10 @@ export const fastAPI = {
       }
       if (endDate) {
         url += `&created_at=lte.${endDate}`;
+      }
+      if (allowedEquipmentIds && allowedEquipmentIds.length > 0) {
+        const eqIdsString = allowedEquipmentIds.join(',');
+        url += `&equipment_id=in.(${eqIdsString})`;
       }
       
       // PERFORMANCE: Add timeout handling and retry logic
@@ -2248,6 +2445,173 @@ export const fastAPI = {
       });
     } catch (error: any) {
       console.error('❌ Error fetching all progress images:', error);
+      return [];
+    }
+  },
+
+  // Get all progress images METADATA ONLY (no image/audio blobs) for Company Highlights - Key Progress
+  // This is optimized for fast initial load and can be combined with a separate heavy-data loader.
+  async getAllProgressImagesMetadata(startDate?: string, endDate?: string, projectIds?: string[], limit?: number, offset?: number) {
+    try {
+      // IMPORTANT: If projectIds are provided, resolve allowed equipment IDs for those projects first
+      // and restrict the metadata query to those equipment_ids.
+      let allowedEquipmentIds: string[] | null = null;
+      if (projectIds && projectIds.length > 0) {
+        try {
+          const projectIdsString = projectIds.join(',');
+          const equipmentForProjects = await api.get(
+            `/equipment?project_id=in.(${projectIdsString})&select=id,project_id&limit=10000`,
+            { timeout: 15000 }
+          );
+          const eqArray = Array.isArray(equipmentForProjects.data) ? equipmentForProjects.data : [];
+          allowedEquipmentIds = [...new Set(eqArray.map((eq: any) => eq.id).filter(Boolean))];
+
+          // If there is no equipment for these projects, there can be no progress images
+          if (allowedEquipmentIds.length === 0) {
+            return [];
+          }
+        } catch (equipmentFilterError) {
+          console.warn('⚠️ Error resolving equipment IDs for project filter in getAllProgressImagesMetadata (non-fatal):', equipmentFilterError);
+          // Fallback: behave as before without equipment_id filter
+          allowedEquipmentIds = null;
+        }
+      }
+
+      const pageLimit = limit || 200;
+      const pageOffset = offset || 0;
+      // NOTE: We intentionally do NOT select image_url or audio_data here to keep payload light.
+      let url = `/equipment_progress_images?select=id,equipment_id,description,uploaded_by,upload_date,created_at&order=created_at.desc&limit=${pageLimit}&offset=${pageOffset}`;
+      if (startDate) {
+        url += `&created_at=gte.${startDate}`;
+      }
+      if (endDate) {
+        url += `&created_at=lte.${endDate}`;
+      }
+      if (allowedEquipmentIds && allowedEquipmentIds.length > 0) {
+        const eqIdsString = allowedEquipmentIds.join(',');
+        url += `&equipment_id=in.(${eqIdsString})`;
+      }
+
+      // Basic metadata fetch with retries on timeout (same pattern as full images API)
+      let response;
+      let retries = 0;
+      const maxRetries = 2;
+
+      while (retries <= maxRetries) {
+        try {
+          response = await api.get(url, { timeout: 20000 });
+          break;
+        } catch (error: any) {
+          if (error?.code === 'ECONNABORTED' || error?.response?.data?.code === '57014' || error?.response?.status === 500) {
+            retries++;
+            if (retries > maxRetries) {
+              console.error('❌ Error fetching progress images metadata: Query timeout after retries', error);
+              return [];
+            }
+            await new Promise(resolve => setTimeout(resolve, 1000 * retries));
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      const images = Array.isArray(response?.data) ? response.data : [];
+
+      // Attach equipment and project data (same pattern as full images API, but still metadata-only)
+      if (images.length > 0) {
+        const equipmentIds = [...new Set(images.map((img: any) => img.equipment_id).filter(Boolean))];
+
+        const equipmentMap: Record<string, any> = {};
+        const batchSize = 15;
+        for (let i = 0; i < equipmentIds.length; i += batchSize) {
+          const batch = equipmentIds.slice(i, i + batchSize);
+          try {
+            const equipmentResponse = await api.get(
+              `/equipment?id=in.(${batch.join(',')})&select=id,tag_number,type,name,project_id&limit=${batchSize}`,
+              { timeout: 15000 }
+            ).catch(() => ({ data: [] }));
+
+            (equipmentResponse.data || []).forEach((eq: any) => {
+              equipmentMap[eq.id] = eq;
+            });
+          } catch (error) {
+            console.warn('⚠️ Error fetching equipment batch for metadata (non-fatal):', error);
+          }
+        }
+
+        const projectIds = [...new Set(Object.values(equipmentMap).map((eq: any) => eq.project_id).filter(Boolean))];
+        const projectMap: Record<string, any> = {};
+        if (projectIds.length > 0) {
+          try {
+            const projectResponse = await api.get(
+              `/projects?id=in.(${projectIds.join(',')})&select=id,name&limit=100`,
+              { timeout: 10000 }
+            ).catch(() => ({ data: [] }));
+
+            (projectResponse.data || []).forEach((proj: any) => {
+              projectMap[proj.id] = proj;
+            });
+          } catch (error) {
+            console.warn('⚠️ Error fetching projects for metadata (non-fatal):', error);
+          }
+        }
+
+        images.forEach((img: any) => {
+          const equipment = equipmentMap[img.equipment_id];
+          img.equipment = equipment ? {
+            ...equipment,
+            projects: equipment.project_id ? projectMap[equipment.project_id] : null
+          } : null;
+        });
+      }
+
+      // Resolve uploaded_by user info (if it's a UUID). Same logic as full images API, but metadata-only.
+      const uploadedByValues = images.map((img: any) => img.uploaded_by).filter(Boolean);
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const userIds = [...new Set(uploadedByValues.filter((val: string) => uuidPattern.test(val)))];
+      let usersMap: Record<string, any> = {};
+
+      if (userIds.length > 0) {
+        try {
+          const usersResponse = await api.get(`/users?id=in.(${userIds.join(',')})&select=id,full_name,email`, { timeout: 10000 });
+          const users = Array.isArray(usersResponse.data) ? usersResponse.data : [];
+          usersMap = users.reduce((acc: any, user: any) => {
+            acc[user.id] = { full_name: user.full_name, email: user.email };
+            return acc;
+          }, {});
+        } catch (userError) {
+          console.warn('⚠️ Could not fetch user data for metadata:', userError);
+        }
+      }
+
+      // Map to the same lightweight shape used by CompanyHighlights, but WITHOUT image/audio blobs
+      return images.map((img: any) => {
+        const uploadedBy = img.uploaded_by;
+        const isUuid = uploadedBy && uuidPattern.test(uploadedBy);
+        const userInfo = isUuid && uploadedBy ? usersMap[uploadedBy] : null;
+
+        return {
+          id: img.id,
+          // No image_url or audio_data here on purpose (metadata-only)
+          description: img.description,
+          image_description: img.description,
+          created_at: img.created_at || img.upload_date,
+          uploadDate: img.upload_date || img.created_at,
+          upload_date: img.upload_date || img.created_at,
+          uploaded_by: uploadedBy,
+          created_by: uploadedBy,
+          created_by_user: userInfo || (uploadedBy && !isUuid ? { full_name: uploadedBy } : null),
+          entry_type: 'progress_image',
+          equipment: img.equipment || {
+            id: img.equipment_id,
+            tag_number: 'N/A',
+            type: 'Equipment',
+            project_id: null
+          }
+        };
+      });
+    } catch (error: any) {
+      console.error('❌ Error fetching progress images metadata:', error);
       return [];
     }
   },

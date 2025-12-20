@@ -1,17 +1,64 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import EquipmentGrid from '@/components/dashboard/EquipmentGrid';
 import { Skeleton } from '@/components/ui/skeleton';
 
 interface StandaloneEquipmentTabProps {
   standaloneEquipment: any[];
   standaloneEquipmentLoading: boolean;
+  onSummaryChange?: (summary: {
+    total: number;
+    active: number;
+    dispatched: number;
+    completed: number;
+  }) => void;
 }
 
 const StandaloneEquipmentTab: React.FC<StandaloneEquipmentTabProps> = ({
   standaloneEquipment,
-  standaloneEquipmentLoading
+  standaloneEquipmentLoading,
+  onSummaryChange,
 }) => {
   const [isViewingDetails, setIsViewingDetails] = useState(false);
+  const [summary, setSummary] = useState<{
+    total: number;
+    active: number;
+    dispatched: number;
+    completed: number;
+  }>({
+    total: standaloneEquipment.length,
+    // Active = Total - Dispatched (progress_phase !== 'dispatched')
+    active: standaloneEquipment.filter((eq: any) => eq.progress_phase !== 'dispatched').length,
+    dispatched: standaloneEquipment.filter((eq: any) => eq.progress_phase === 'dispatched').length,
+    completed: standaloneEquipment.filter((eq: any) => eq.status === 'completed').length,
+  });
+
+  const handleSummaryChange = useCallback((next: {
+    total: number;
+    active: number;
+    dispatched: number;
+    completed: number;
+  }) => {
+    setSummary(next);
+    if (onSummaryChange) {
+      onSummaryChange(next);
+    }
+  }, [onSummaryChange]);
+
+  // Sync summary with incoming standaloneEquipment prop (initial load or refetch)
+  useEffect(() => {
+    const total = standaloneEquipment.length;
+    const completed = standaloneEquipment.filter((eq: any) => eq.status === 'completed').length;
+    const dispatched = standaloneEquipment.filter((eq: any) => eq.progress_phase === 'dispatched').length;
+    // Active = Total - Dispatched (progress_phase !== 'dispatched')
+    const active = standaloneEquipment.filter((eq: any) => eq.progress_phase !== 'dispatched').length;
+
+    handleSummaryChange({
+      total,
+      active,
+      dispatched,
+      completed,
+    });
+  }, [standaloneEquipment, handleSummaryChange]);
 
   return (
     <div className="mt-8">
@@ -23,7 +70,7 @@ const StandaloneEquipmentTab: React.FC<StandaloneEquipmentTabProps> = ({
               <div className="flex items-center justify-between">
                 <div>
                   <p className="text-green-100 text-sm font-medium uppercase tracking-wide">Total Standalone Equipment</p>
-                  <p className="text-4xl font-bold text-white mt-2">{standaloneEquipment.length}</p>
+                  <p className="text-4xl font-bold text-white mt-2">{summary.total}</p>
                   <p className="text-green-200 text-sm mt-2 flex items-center gap-2">
                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -47,9 +94,7 @@ const StandaloneEquipmentTab: React.FC<StandaloneEquipmentTabProps> = ({
                 <div>
                   <p className="text-emerald-100 text-sm font-medium uppercase tracking-wide">Active Equipment</p>
                   <p className="text-4xl font-bold text-white mt-2">
-                    {standaloneEquipment.filter((eq: any) =>
-                      eq.status !== 'completed' && eq.status !== 'pending'
-                    ).length}
+                    {summary.active}
                   </p>
                   <p className="text-emerald-200 text-sm mt-2 flex items-center gap-2">
                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -89,6 +134,7 @@ const StandaloneEquipmentTab: React.FC<StandaloneEquipmentTabProps> = ({
           onUserAdded={undefined}
           onActivityUpdate={undefined}
           onViewingDetailsChange={setIsViewingDetails}
+          onSummaryChange={handleSummaryChange}
         />
       )}
     </div>

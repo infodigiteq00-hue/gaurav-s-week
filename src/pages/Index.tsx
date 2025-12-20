@@ -17,7 +17,7 @@ import { useToast } from "@/hooks/use-toast";
 import axios from "axios";
 import { logProjectCreated, logProjectUpdated, logProjectDeleted } from "@/lib/activityLogger";
 import { generateRecommendationLetterWord } from "@/utils/wordGenerator";
-import { getCache, setCache, prefetchWithCache, CACHE_KEYS, clearCache, removeCache, initializeCacheCleanup, updateCacheRemoveItem, updateCacheUpsertItem } from "@/utils/cache";
+import { getCache, setCache, prefetchWithCache, CACHE_KEYS, clearCache, removeCache, initializeCacheCleanup } from "@/utils/cache";
 
 
 
@@ -101,6 +101,12 @@ const Index = () => {
   // Standalone Equipment state
   const [standaloneEquipment, setStandaloneEquipment] = useState<any[]>([]);
   const [standaloneEquipmentLoading, setStandaloneEquipmentLoading] = useState(false);
+  const [standaloneEquipmentSummary, setStandaloneEquipmentSummary] = useState<{
+    total: number;
+    active: number;
+    dispatched: number;
+    completed: number;
+  } | null>(null);
   
   // Pagination state for project cards
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -193,41 +199,17 @@ const Index = () => {
           setUserEmail('');
         }
         
-        // Fetch firm data if firm_id is available (with caching - priority loader)
+        // Fetch firm data if firm_id is available
         if (userData && userData.firm_id) {
           try {
-            // Cache key for firm logo (per firm_id)
-            const firmLogoCacheKey = `${CACHE_KEYS.FIRM_LOGO}_${userData.firm_id}`;
-            
-            // Fetch with cache (priority loader - never cleared)
-            const firmData = await prefetchWithCache(
-              firmLogoCacheKey,
-              async () => {
-                const data = await fastAPI.getFirmById(userData.firm_id);
-                return {
-                  name: data?.name || '',
-                  logo_url: data?.logo_url || null
-                };
-              },
-              { 
-                ttl: 24 * 60 * 60 * 1000, // 24 hours TTL (same as tab counters)
-                maxSize: 500 * 1024 // 500KB max (logo URL is small)
-              }
-            );
-            
+            const firmData = await fastAPI.getFirmById(userData.firm_id);
             if (firmData) {
               setFirmName(firmData.name || '');
               setFirmLogo(firmData.logo_url || null);
             }
           } catch (error) {
             console.error('❌ Error fetching firm data:', error);
-            // Try to use cached logo if available
-            const firmLogoCacheKey = `${CACHE_KEYS.FIRM_LOGO}_${userData.firm_id}`;
-            const cachedFirmData = getCache<{ name: string; logo_url: string | null }>(firmLogoCacheKey);
-            if (cachedFirmData) {
-              setFirmName(cachedFirmData.name || '');
-              setFirmLogo(cachedFirmData.logo_url || null);
-            }
+            // Continue without firm data
           }
         }
         
@@ -956,22 +938,20 @@ const Index = () => {
       setProjects(transformedProjects);
       setFilteredProjects(transformedProjects);
       
-      // Incremental cache update: Add new project to cache (don't clear entire cache)
+      // Invalidate and update project cards cache (lightweight version)
+      // Only cache active projects (not completed), limit to 24 projects max
       const cacheKey = `${CACHE_KEYS.PROJECT_CARDS}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-      // Find the newly added project (it should be in transformedProjects but not in current projects)
-      const newProject = transformedProjects.find((p: any) => !projects.find((existing: any) => existing.id === p.id));
-      if (newProject && newProject.status !== 'completed') {
-        // Create lightweight version for cache
-        const lightweightProject = {
-          ...newProject,
-          equipment: [] // Remove equipment array to save space
-        };
-        // Incremental update: add new project to cache, keep rest intact
-        updateCacheUpsertItem(cacheKey, lightweightProject, { 
-          ttl: 10 * 60 * 1000, // 10 minutes TTL
-          maxSize: 1 * 1024 * 1024 // 1MB max
-        });
-      }
+      const activeProjects = transformedProjects
+        .filter((p: any) => p.status !== 'completed')
+        .slice(0, 24); // Limit to 24 projects max
+      const lightweightProjects = activeProjects.map((p: any) => ({
+        ...p,
+        equipment: [] // Remove equipment array to save space
+      }));
+      setCache(cacheKey, lightweightProjects, { 
+        ttl: 10 * 60 * 1000, // 10 minutes TTL
+        maxSize: 1 * 1024 * 1024 // 1MB max
+      });
       
     } catch (error) {
       console.error('❌ Error refreshing projects:', error);
@@ -1094,11 +1074,25 @@ const Index = () => {
   const handleDeleteProject = async (projectId: string) => {
     if (window.confirm('Are you sure you want to delete this project? This action cannot be undone. This will also delete all associated equipment.')) {
       try {
+        
+        // First, delete all associated equipment
+        try {
+          const equipmentResponse = await fastAPI.getEquipmentByProject(projectId);
+          const equipmentArray = equipmentResponse as any[];
+          if (equipmentArray && equipmentArray.length > 0) {
+            for (const equipment of equipmentArray) {
+              await fastAPI.deleteEquipment(equipment.id);
+            }
+          }
+        } catch (equipmentError) {
+          console.warn('⚠️ Could not delete associated equipment:', equipmentError);
+        }
+        
         // Get project name for logging before deletion
         const projectToDelete = projects.find(p => p.id === projectId);
         const projectName = projectToDelete?.name || 'Unknown Project';
         
-        // Delete the project (this will also delete all associated equipment and dependencies)
+        // Then delete the project
         await fastAPI.deleteProject(projectId);
         
         // Log project deletion
@@ -1108,21 +1102,17 @@ const Index = () => {
           setProjects(prev => prev.filter(p => p.id !== projectId));
           setFilteredProjects(prev => prev.filter(p => p.id !== projectId));
           
-          // Update project cards cache incrementally (remove only this project, keep rest)
+          // Invalidate project cards cache
           const userData = JSON.parse(localStorage.getItem('userData') || '{}');
           const firmId = userData.firm_id;
           const userRole = localStorage.getItem('userRole');
           const userId = localStorage.getItem('userId');
           if (firmId) {
             const cacheKey = `${CACHE_KEYS.PROJECT_CARDS}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-            // Incremental update: remove only this project from cache, keep rest intact
-            updateCacheRemoveItem(cacheKey, projectId, { 
-              ttl: 10 * 60 * 1000, // 10 minutes TTL
-              maxSize: 1 * 1024 * 1024 // 1MB max
-            });
+            removeCache(cacheKey);
           }
           
-          // Remove equipment cache for this project (project-specific, safe to remove)
+          // Also invalidate equipment cache for this project
           removeCache(`${CACHE_KEYS.EQUIPMENT}_${projectId}`);
         
         // Navigate back to project list if currently viewing the deleted project
@@ -1819,32 +1809,25 @@ Note: Please download the Recommendation Letter template using the link above, f
         } : p
     ));
     
-    // Incremental cache update: Update only this project in cache (don't clear entire cache)
+    // Update project cards cache (lightweight version)
+    // Only cache active projects (not completed), limit to 24 projects max
     const userData = JSON.parse(localStorage.getItem('userData') || '{}');
     const firmId = userData.firm_id;
     const userRole = localStorage.getItem('userRole');
     const userId = localStorage.getItem('userId');
     if (firmId) {
       const cacheKey = `${CACHE_KEYS.PROJECT_CARDS}_${firmId}_${userRole || 'none'}_${userId || 'none'}`;
-      const updatedProject = updatedProjects.find((p: any) => p.id === updatedProjectData.id);
-      if (updatedProject && updatedProject.status !== 'completed') {
-        // Create lightweight version for cache
-        const lightweightProject = {
-          ...updatedProject,
-          equipment: [] // Remove equipment array to save space
-        };
-        // Incremental update: update only this project in cache, keep rest intact
-        updateCacheUpsertItem(cacheKey, lightweightProject, { 
-          ttl: 10 * 60 * 1000, // 10 minutes TTL
-          maxSize: 1 * 1024 * 1024 // 1MB max
-        });
-      } else if (updatedProject && updatedProject.status === 'completed') {
-        // If project is now completed, remove it from cache
-        updateCacheRemoveItem(cacheKey, updatedProjectData.id, { 
-          ttl: 10 * 60 * 1000,
-          maxSize: 1 * 1024 * 1024
-        });
-      }
+      const activeProjects = updatedProjects
+        .filter((p: any) => p.status !== 'completed')
+        .slice(0, 24); // Limit to 24 projects max
+      const lightweightProjects = activeProjects.map((p: any) => ({
+        ...p,
+        equipment: [] // Remove equipment array to save space
+      }));
+      setCache(cacheKey, lightweightProjects, { 
+        ttl: 10 * 60 * 1000, // 10 minutes TTL
+        maxSize: 1 * 1024 * 1024 // 1MB max
+      });
     }
       
     setShowAddProjectForm(false);
@@ -1922,7 +1905,7 @@ Note: Please download the Recommendation Letter template using the link above, f
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
                   </svg>
-                  Standalone Equipment ({cachedTabCounters?.standaloneEquipment ?? standaloneEquipment.length})
+                  Standalone Equipment ({standaloneEquipmentSummary?.total ?? cachedTabCounters?.standaloneEquipment ?? standaloneEquipment.length})
                 </div>
               </button>
              
@@ -2786,6 +2769,7 @@ Note: Please download the Recommendation Letter template using the link above, f
           <StandaloneEquipmentTab
             standaloneEquipment={standaloneEquipment}
             standaloneEquipmentLoading={standaloneEquipmentLoading}
+            onSummaryChange={setStandaloneEquipmentSummary}
           />
         ) : mainTab === 'tasks' ? (
           <TasksTab />

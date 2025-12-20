@@ -22,77 +22,34 @@ const Login = () => {
   const isSubmittingRef = useRef(false);
   const timeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Clear stale auth data on component mount - MORE AGGRESSIVE CLEANUP
+  // Clear stale auth data on component mount - NON-BLOCKING for better performance
   useEffect(() => {
-    const clearStaleAuthData = async () => {
-      try {
-        // console.log('🧹 AGGRESSIVE: Clearing ALL stale auth data...');
-        
-        // 1. Force sign out from Supabase (clears session)
-        try {
-          await supabase.auth.signOut();
-          // console.log('✅ Supabase session cleared');
-        } catch (signOutError) {
-          console.warn('⚠️ SignOut warning (non-fatal):', signOutError);
-          // Continue with localStorage cleanup even if signOut fails
-        }
-        
-        // 2. Clear ALL localStorage items (Supabase stores tokens here)
-        const allKeys = Object.keys(localStorage);
-        const supabaseKeys = allKeys.filter(key => 
-          key.startsWith('sb-') || 
-          key.includes('supabase') ||
-          key.includes('auth') ||
-          key === 'userData' || 
-          key === 'userRole' || 
-          key === 'userName' || 
-          key === 'userEmail' || 
-          key === 'firmId' || 
-          key === 'userId' ||
-          key === 'sb-access-token' ||
-          key === 'sb-refresh-token'
-        );
-        
-        supabaseKeys.forEach(key => {
-          // console.log('🗑️ Removing localStorage key:', key);
-          localStorage.removeItem(key);
-        });
-        
-        // 3. Clear ALL sessionStorage
-        sessionStorage.clear();
-        // console.log('✅ SessionStorage cleared');
-        
-        // 4. Force Supabase to refresh its internal state
-        try {
-          const { data: { session } } = await supabase.auth.getSession();
-          if (session) {
-            console.warn('⚠️ Session still exists after cleanup, forcing removal...');
-            await supabase.auth.signOut();
-            // Clear localStorage again
-            supabaseKeys.forEach(key => localStorage.removeItem(key));
-            // Wait for cleanup
-            await new Promise(resolve => setTimeout(resolve, 100));
-          }
-        } catch (e) {
-          console.warn('⚠️ Session check failed (non-fatal):', e);
-        }
-        
-        // console.log('✅ ALL stale auth data cleared');
-      } catch (error) {
-        console.error('❌ Error clearing stale auth data:', error);
-        // Even if cleanup fails, clear localStorage manually
-        try {
-          const allKeys = Object.keys(localStorage);
-          allKeys.filter(key => key.startsWith('sb-') || key.includes('auth')).forEach(key => {
-            localStorage.removeItem(key);
+    // Clear localStorage immediately (synchronous, fast)
+    const keys = Object.keys(localStorage).filter(key => 
+      key.startsWith('sb-') || 
+      key.includes('supabase') ||
+      key === 'userData' || 
+      key === 'userRole' || 
+      key === 'userName' || 
+      key === 'userEmail' || 
+      key === 'firmId' || 
+      key === 'userId'
+    );
+    keys.forEach(key => localStorage.removeItem(key));
+    
+    // Clear session asynchronously (non-blocking) - don't wait for it
+    supabase.auth.getSession()
+      .then(({ data: { session } }) => {
+        if (session) {
+          // Sign out in background - don't block
+          supabase.auth.signOut().catch(() => {
+            // Ignore errors - already cleared localStorage
           });
-        } catch (e) {
-          console.error('❌ Failed to clear localStorage:', e);
         }
-      }
-    };
-
-    clearStaleAuthData();
+      })
+      .catch(() => {
+        // Ignore - already cleared localStorage
+      });
     
     // Cleanup timeout on unmount
     return () => {
@@ -145,21 +102,58 @@ const Login = () => {
     }, 500); // 0.5 second delay
   };
 
+  // Helper function to add timeout to Supabase auth calls
+  const withTimeout = <T,>(promise: Promise<T>, timeoutMs: number = 15000): Promise<T> => {
+    return Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        setTimeout(() => reject(new Error('Request timeout')), timeoutMs);
+      })
+    ]);
+  };
+
+  // Helper function to retry with exponential backoff
+  const retryWithBackoff = async <T,>(
+    fn: () => Promise<T>,
+    maxRetries: number = 2,
+    baseDelay: number = 500 // Reduced from 1000ms to 500ms for faster retries
+  ): Promise<T> => {
+    let lastError: any;
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      try {
+        return await fn();
+      } catch (error: any) {
+        lastError = error;
+        // Don't retry on auth errors (wrong password, etc.) or timeout errors
+        if (error?.message?.includes('Invalid login') || 
+            error?.message?.includes('Email not confirmed') ||
+            error?.message?.includes('Request timeout') ||
+            error?.status === 400) {
+          throw error;
+        }
+        // Exponential backoff: 500ms, 1s (reduced delays)
+        if (attempt < maxRetries - 1) {
+          const delay = baseDelay * Math.pow(2, attempt);
+          await new Promise(resolve => setTimeout(resolve, delay));
+        }
+      }
+    }
+    throw lastError;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     
     // Prevent multiple simultaneous submissions
     if (isSubmittingRef.current) {
-      // console.log('⚠️ Login already in progress, ignoring duplicate submission');
       return;
     }
     
-    // console.log('🚀 Form submitted!');
     isSubmittingRef.current = true;
     setLoading(true);
     setError("");
 
-    // Set timeout protection (30 seconds)
+    // Set timeout protection (45 seconds to account for retries: 3 attempts × 12s + backoff delays)
     timeoutRef.current = setTimeout(() => {
       if (isSubmittingRef.current) {
         console.error('⏱️ Login timeout - operation took too long');
@@ -167,94 +161,32 @@ const Login = () => {
         setLoading(false);
         isSubmittingRef.current = false;
       }
-    }, 30000); // 30 seconds timeout
+    }, 45000); // 45 seconds timeout (accounts for retries)
 
     try {
-      // AGGRESSIVE session cleanup before new login
-      // console.log('🧹 AGGRESSIVE: Cleaning up any existing sessions before login...');
-      try {
-        // Step 1: Clear localStorage first (remove tokens before signOut)
-        const allKeys = Object.keys(localStorage);
-        allKeys.filter(key => key.startsWith('sb-') || key.includes('supabase')).forEach(key => {
-          localStorage.removeItem(key);
-        });
-        
-        // Step 2: Force sign out (try both methods)
-        try {
-          await supabase.auth.signOut();
-        } catch (signOutErr) {
-          console.warn('⚠️ Standard signOut failed, trying alternate method:', signOutErr);
-        }
-        
-        // Step 3: Clear sessionStorage
-        sessionStorage.clear();
-        
-        // Step 4: Verify and force clear again if needed
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session) {
-          console.warn('⚠️ Session still exists, forcing removal again...');
-          // Clear localStorage again
-          const remainingKeys = Object.keys(localStorage);
-          remainingKeys.filter(key => key.startsWith('sb-') || key.includes('supabase')).forEach(key => {
-            localStorage.removeItem(key);
-          });
-          // Try signOut again
-          await supabase.auth.signOut();
-          // Wait a bit for async cleanup
-          await new Promise(resolve => setTimeout(resolve, 200));
-        }
-        
-        // Step 5: Final verification
-        const { data: { session: finalSession } } = await supabase.auth.getSession();
-        if (finalSession) {
-          console.warn('⚠️ Session persists after cleanup, clearing localStorage one more time...');
-          const finalKeys = Object.keys(localStorage);
-          finalKeys.filter(key => key.startsWith('sb-')).forEach(key => {
-            localStorage.removeItem(key);
-          });
-        }
-        
-        // console.log('✅ Existing session cleared completely');
-        
-        // Small delay to ensure cleanup completes
-        await new Promise(resolve => setTimeout(resolve, 100));
-      } catch (cleanupError) {
-        console.warn('⚠️ Session cleanup warning (non-fatal):', cleanupError);
-        // Manually clear localStorage anyway as fallback
-        try {
-          const allKeys = Object.keys(localStorage);
-          allKeys.filter(key => key.startsWith('sb-')).forEach(key => {
-            localStorage.removeItem(key);
-          });
-          sessionStorage.clear();
-        } catch (e) {
-          console.warn('⚠️ Manual cleanup failed:', e);
-        }
-      }
-      // console.log('🔍 Attempting to sign in with:', formData.email);
-      // console.log('🔍 Supabase client:', supabase);
-      // console.log('🔍 Supabase auth:', supabase.auth);
+      // Skip session cleanup - already done on mount (non-blocking)
+      // Go straight to login for faster response
       
-      // Sign in with Supabase first
-      // console.log('🔍 Calling supabase.auth.signInWithPassword...');
-      
+      // Sign in with Supabase with timeout and retry
       let authData: any = null;
       let authError: any = null;
 
       try {
-        // console.log('🔍 Waiting for authentication response...');
+        // Retry login up to 2 times with exponential backoff (only on network errors)
+        const result = await retryWithBackoff(
+          () => withTimeout(
+            supabase.auth.signInWithPassword({
+              email: formData.email,
+              password: formData.password,
+            }),
+            8000 // 8 second timeout per attempt (reduced from 10s - should be fast now)
+          ),
+          2, // max 2 retries
+          500 // start with 500ms delay (reduced from 1000ms)
+        );
         
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: formData.email,
-          password: formData.password,
-        });
-        
-        authData = data;
-        authError = error;
-        
-        // console.log('🔍 Sign in result:', { authData, authError });
-        // console.log('🔍 Data user:', authData?.user);
-        // console.log('🔍 Data session:', authData?.session);
+        authData = result.data;
+        authError = result.error;
         
         if (authError) {
           console.error('🚨 Sign in error:', authError);
@@ -273,53 +205,44 @@ const Login = () => {
           isSubmittingRef.current = false;
           return;
         }
-
-        // console.log('✅ User authenticated successfully:', authData.user.id);
-      } catch (error) {
+      } catch (error: any) {
         console.error('🚨 Login error:', error);
-        setError("Login failed. Please check your credentials and try again.");
+        if (error?.message === 'Request timeout') {
+          setError("Login timeout: The server took too long to respond. This may be due to network issues. Please check your connection and try again.");
+        } else if (error?.message?.includes('Invalid login') || error?.message?.includes('Invalid credentials')) {
+          setError("Invalid email or password. Please check your credentials and try again.");
+        } else {
+          setError(`Login failed: ${error?.message || 'Unknown error'}. Please try again.`);
+        }
         if (timeoutRef.current) clearTimeout(timeoutRef.current);
         setLoading(false);
         isSubmittingRef.current = false;
         return;
       }
 
-      // Get user role from our users table with proper error handling
-      // console.log('🔍 Querying users table for role...');
-      // console.log('🔍 User ID from auth:', authData.user.id);
-      // console.log('🔍 User email from auth:', authData.user.email);
-      
+      // Get user role from our users table - OPTIMIZED: use only user ID (guaranteed from auth)
       let userData = null;
       let userError = null;
 
       try {
-        // First try to find user by email (more reliable)
-        // console.log('🔍 Searching user by email...');
-        const { data: userByEmail, error: emailError } = await supabase
-          .from('users')
-          .select('id, role, full_name, firm_id, email, is_active')
-          .eq('email', authData.user.email)
-          .single();
-
-        if (userByEmail && !emailError) {
-          // console.log('✅ User found by email:', userByEmail);
-          userData = userByEmail;
-        } else {
-          // console.log('🔍 User not found by email, trying by ID...');
-          // Try by ID as fallback
-          const { data: userById, error: idError } = await supabase
+        // Use only ID query (faster, guaranteed to exist from auth) - reduced from 8s to 5s timeout
+        const idResult = await withTimeout(
+          supabase
             .from('users')
             .select('id, role, full_name, firm_id, email, is_active')
             .eq('id', authData.user.id)
-            .single();
+            .maybeSingle(),
+          5000 // 5 second timeout (reduced from 8s)
+        );
 
-          if (userById && !idError) {
-            // console.log('✅ User found by ID:', userById);
-            userData = userById;
-          } else {
-            // console.log('🔍 User not found in database, creating new record...');
-            // Create user record with no role - no dashboard access
-            const { data: newUser, error: createError } = await supabase
+        if (idResult.data && !idResult.error) {
+          userData = idResult.data;
+        } 
+        // If user not found, create new record
+        else if (idResult.error?.code === 'PGRST116') {
+          // User not found - create new record
+          const createResult = await withTimeout(
+            supabase
               .from('users')
               .insert([
                 {
@@ -331,20 +254,25 @@ const Login = () => {
                 }
               ])
               .select()
-              .single();
+              .single(),
+            5000 // 5 second timeout (reduced from 8s)
+          );
 
-            if (newUser && !createError) {
-              // console.log('✅ User record created successfully:', newUser);
-              userData = newUser;
-            } else {
-              console.error('🚨 Error creating user record:', createError);
-              userError = createError;
-            }
+          if (createResult.data && !createResult.error) {
+            userData = createResult.data;
+          } else {
+            userError = createResult.error;
           }
+        } else {
+          userError = idResult.error || new Error('Failed to fetch user data');
         }
-      } catch (error) {
+      } catch (error: any) {
         console.error('🚨 Database query error:', error);
-        userError = error;
+        if (error?.message === 'Request timeout') {
+          userError = new Error('Database query timeout. Please try again.');
+        } else {
+          userError = error;
+        }
       }
 
       if (userError) {
@@ -373,8 +301,6 @@ const Login = () => {
         isSubmittingRef.current = false;
         return;
       }
-
-      // console.log('✅ Login successful, user data:', userData);
       
       // Clear timeout since we succeeded
       if (timeoutRef.current) {
@@ -391,16 +317,14 @@ const Login = () => {
         firm_id: userData.firm_id
       };
       
-      // console.log('🎯 User role for redirect:', userData.role);
-      // console.log('🎯 Firm ID:', userData.firm_id);
-      
-      // Clear cache on login to ensure fresh data
-      try {
-        const { clearCache } = await import('@/utils/cache');
-        clearCache();
-      } catch (cacheError) {
-        console.warn('⚠️ Cache clear error (non-fatal):', cacheError);
-      }
+      // Clear cache on login to ensure fresh data (non-blocking)
+      import('@/utils/cache').then(({ clearCache }) => {
+        clearCache().catch(() => {
+          // Non-fatal
+        });
+      }).catch(() => {
+        // Non-fatal
+      });
 
       // Store in localStorage with error handling
       try {
@@ -415,12 +339,11 @@ const Login = () => {
         // Continue with redirect even if localStorage fails
       }
 
-      // Show success message
-      // console.log('✅ Login successful! Redirecting to dashboard...');
-      // console.log(`✅ Welcome back, ${userData.full_name}! Role: ${userData.role}`);
-      
       // Show success toast
-      toast({ title: 'Success', description: `Login successful!\n\n👤 Welcome back, ${userData.full_name}!\n🎯 Role: ${userData.role.replace('_', ' ')}\n🚀 Redirecting to dashboard...` });
+      toast({ 
+        title: 'Success', 
+        description: `Login successful!\n\n👤 Welcome back, ${userData.full_name}!\n🎯 Role: ${userData.role.replace('_', ' ')}\n🚀 Redirecting to dashboard...` 
+      });
       
       // Reset loading state before redirect
       setLoading(false);
@@ -435,9 +358,13 @@ const Login = () => {
         window.location.href = userData.role === 'super_admin' ? '/super-admin' : '/company-dashboard';
       }
 
-    } catch (err) {
+    } catch (err: any) {
       console.error('🚨 Error during sign in:', err);
-      setError("An error occurred during sign in. Please try again.");
+      if (err?.message === 'Request timeout') {
+        setError("Login timeout: The request took too long. Please check your connection and try again.");
+      } else {
+        setError("An error occurred during sign in. Please try again.");
+      }
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
       setLoading(false);
       isSubmittingRef.current = false;
