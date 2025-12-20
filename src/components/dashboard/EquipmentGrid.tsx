@@ -50,9 +50,16 @@ interface EquipmentGridProps {
   onUserAdded?: () => void; // Callback to refresh Settings tab
   onActivityUpdate?: () => void; // Callback to refresh Activity Logs
   onViewingDetailsChange?: (isViewing: boolean) => void; // Callback to notify parent when viewing details
+  // Optional summary callback (used by StandaloneEquipmentTab to keep header counters in sync)
+  onSummaryChange?: (summary: {
+    total: number;
+    active: number;
+    dispatched: number;
+    completed: number;
+  }) => void;
 }
 
-const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetails, onViewVDCR, onUserAdded, onActivityUpdate, onViewingDetailsChange }: EquipmentGridProps) => {
+const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetails, onViewVDCR, onUserAdded, onActivityUpdate, onViewingDetailsChange, onSummaryChange }: EquipmentGridProps) => {
   const { toast } = useToast();
   const { user } = useAuth();
   const [imageIndices, setImageIndices] = useState<Record<string, number>>({});
@@ -839,6 +846,25 @@ const EquipmentGrid = ({ equipment, projectName, projectId, onBack, onViewDetail
       loadProjectMembers();
     }
   }, [equipment, projectId]);
+
+  // Keep optional summary (total/active/dispatched/completed) in sync for standalone equipment
+  useEffect(() => {
+    if (!onSummaryChange || projectId !== 'standalone') return;
+
+    const total = localEquipment.length;
+    const completed = localEquipment.filter((eq: any) => eq.status === 'completed').length;
+    // Dispatched is tracked via progressPhase, not status
+    const dispatched = localEquipment.filter((eq: any) => eq.progressPhase === 'dispatched').length;
+    // Active = Total - Dispatched (progressPhase !== 'dispatched')
+    const active = localEquipment.filter((eq: any) => eq.progressPhase !== 'dispatched').length;
+
+    onSummaryChange({
+      total,
+      active,
+      dispatched,
+      completed,
+    });
+  }, [localEquipment, projectId, onSummaryChange]);
 
   // Load project members for team assignment
   const loadProjectMembers = async () => {

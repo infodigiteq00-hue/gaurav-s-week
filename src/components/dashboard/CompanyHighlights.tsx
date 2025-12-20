@@ -46,35 +46,8 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
   const [assignedProjectIds, setAssignedProjectIds] = useState<string[]>([]);
   const [firmId, setFirmId] = useState<string>('');
   const [firmProjectIds, setFirmProjectIds] = useState<string[]>([]);
+  const [projectIdsLoaded, setProjectIdsLoaded] = useState(false);
 
-  // Load user role and fetch assigned projects on mount
-  useEffect(() => {
-    const loadUserData = () => {
-      const role = localStorage.getItem('userRole') || '';
-      const userId = localStorage.getItem('userId') || '';
-      const userFirmId = localStorage.getItem('firmId') || '';
-
-      setUserRole(role);
-      setFirmId(userFirmId);
-      if (userFirmId) {
-        // Preload all project IDs for this firm to enforce firm-level isolation
-        fetchFirmProjects(userFirmId);
-      }
-
-      // If VDCR Manager, set active tab to documentation
-      if (role === 'vdcr_manager') {
-        setActiveTab('documentation');
-      }
-      
-      // Fetch assigned project IDs if not firm_admin
-      if (role !== 'firm_admin' && userId) {
-        fetchAssignedProjects(userId);
-      }
-    };
-    
-    loadUserData();
-  }, []);
-  
   // Fetch all project IDs for the current firm (used for firm_admin scoping and to validate memberships)
   const fetchFirmProjects = async (firmId: string) => {
     try {
@@ -100,6 +73,41 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
       setAssignedProjectIds([]);
     }
   };
+
+  // Load user role and fetch assigned projects on mount
+  useEffect(() => {
+    const loadUserData = async () => {
+      const role = localStorage.getItem('userRole') || '';
+      const userId = localStorage.getItem('userId') || '';
+      const userFirmId = localStorage.getItem('firmId') || '';
+
+      setUserRole(role);
+      setFirmId(userFirmId);
+      
+      // If VDCR Manager, set active tab to documentation
+      if (role === 'vdcr_manager') {
+        setActiveTab('documentation');
+      }
+      
+      // Fetch project IDs based on role
+      if (role === 'firm_admin') {
+        if (userFirmId) {
+          // Preload all project IDs for this firm to enforce firm-level isolation
+          await fetchFirmProjects(userFirmId);
+        }
+        setProjectIdsLoaded(true);
+      } else if (userId) {
+        // Fetch assigned project IDs for non-firm-admin users
+        await fetchAssignedProjects(userId);
+        setProjectIdsLoaded(true);
+      } else {
+        // No userId, mark as loaded anyway (will show empty state)
+        setProjectIdsLoaded(true);
+      }
+    };
+    
+    loadUserData();
+  }, []);
   
   // Check if user can see a tab
   const canSeeTab = (tab: ActiveTab) => {
@@ -112,6 +120,11 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
   
   // Fetch milestone updates - Equipment with next milestones
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchMilestoneUpdates = async () => {
       try {
         const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
@@ -175,7 +188,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'milestone' && canSeeTab('milestone')) {
       fetchMilestoneUpdates();
     }
-  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmId, firmProjectIds]);
+  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmId, firmProjectIds, projectIdsLoaded]);
   
   // Filter data by assigned projects
   const filterByAssignedProjects = (data: any[], projectIdKey: string = 'project_id') => {
@@ -249,6 +262,11 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
   // Fetch production updates (progress images for Key Progress, progress entries for All Updates)
   // FIX: Added request cancellation and fixed state clearing
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     // Create abort controller for request cancellation
     const abortController = new AbortController();
     let isMounted = true;
@@ -364,12 +382,17 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
       isMounted = false;
       abortController.abort();
     };
-  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds, firmProjectIds, timePeriod]);
+  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds, firmProjectIds, timePeriod, projectIdsLoaded]);
 
   // Fetch equipment card updates (equipment_updated activity logs)
   // NOTE: This runs separately for "All Updates" tab but doesn't affect the main loading state
   // to avoid conflicts with production updates loading
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchEquipmentCardUpdates = async () => {
       // Don't set main loading state here to avoid conflicts
       // Equipment card updates are fetched separately and merged if needed
@@ -457,7 +480,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'production' && canSeeTab('production') && productionSubTab === 'all-updates') {
       fetchEquipmentCardUpdates();
     }
-  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds]);
+  }, [dateRangeStart, dateRangeEnd, isExpanded, activeTab, productionSubTab, userRole, assignedProjectIds, projectIdsLoaded]);
 
   // Audio playback function
   const playAudio = (audioData: string, entryId: string) => {
@@ -632,6 +655,11 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
   // Fetch documentation updates - only those with status changes (cached metadata)
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchDocumentationUpdates = async () => {
       try {
         const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
@@ -685,11 +713,16 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'documentation' && canSeeTab('documentation')) {
       fetchDocumentationUpdates();
     }
-  }, [dateRangeStart, dateRangeEnd, activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds, timePeriod]);
+  }, [dateRangeStart, dateRangeEnd, activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds, timePeriod, projectIdsLoaded]);
 
   // Fetch timeline updates - ALL equipment ordered by days remaining (not filtered by time period)
   // Uses po_cdd (PO-CDD) field instead of completion_date
   useEffect(() => {
+    // Wait for project IDs to be loaded before fetching
+    if (!projectIdsLoaded) {
+      return;
+    }
+
     const fetchTimelineUpdates = async () => {
       try {
         const projectIds = userRole === 'firm_admin' ? firmProjectIds : assignedProjectIds;
@@ -796,7 +829,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     if (isExpanded && activeTab === 'timeline' && canSeeTab('timeline')) {
       fetchTimelineUpdates();
     }
-  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds]);
+  }, [activeTab, isExpanded, userRole, assignedProjectIds, firmProjectIds, projectIdsLoaded]);
 
   // Clear search queries when switching tabs
   useEffect(() => {
@@ -808,7 +841,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
   // Auto-refresh data every 30 seconds
   useEffect(() => {
-    if (!isExpanded) return;
+    if (!isExpanded || !projectIdsLoaded) return;
 
     const refreshData = async () => {
       if (activeTab === 'production' && canSeeTab('production')) {
@@ -999,7 +1032,7 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
 
     const interval = setInterval(refreshData, 30000); // Refresh every 30 seconds
     return () => clearInterval(interval);
-  }, [isExpanded, activeTab, productionSubTab, dateRangeStart, dateRangeEnd, userRole, assignedProjectIds, firmProjectIds]);
+  }, [isExpanded, activeTab, productionSubTab, dateRangeStart, dateRangeEnd, userRole, assignedProjectIds, firmProjectIds, projectIdsLoaded]);
 
   const formatTimeAgo = (dateString: string) => {
     try {
