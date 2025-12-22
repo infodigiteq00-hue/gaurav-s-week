@@ -231,37 +231,53 @@ const Login = () => {
             .from('users')
             .select('id, role, full_name, firm_id, email, is_active')
             .eq('id', authData.user.id)
-            .maybeSingle(),
+            .maybeSingle() as unknown as Promise<any>,
           5000 // 5 second timeout (reduced from 8s)
         );
 
         if (idResult.data && !idResult.error) {
           userData = idResult.data;
         } 
-        // If user not found, create new record
-        else if (idResult.error?.code === 'PGRST116') {
-          // User not found - create new record
-          const createResult = await withTimeout(
+        // If user not found by ID, try email-based lookup (handles ID mismatches)
+        else if (idResult.error?.code === 'PGRST116' || !idResult.data) {
+          // Try email-based lookup as fallback
+          console.log('⚠️ User not found by ID, trying email-based lookup...');
+          const emailResult = await withTimeout(
             supabase
               .from('users')
-              .insert([
-                {
+              .select('id, role, full_name, firm_id, email, is_active')
+              .eq('email', authData.user.email)
+              .maybeSingle() as unknown as Promise<any>,
+            5000 // 5 second timeout
+          );
+
+          if (emailResult.data && !emailResult.error) {
+            userData = emailResult.data;
+            console.log('✅ User found by email:', emailResult.data.email);
+          } else if (emailResult.error?.code === 'PGRST116') {
+            // User not found by email either - create new record
+            const createResult = await withTimeout(
+              supabase
+                .from('users')
+                .insert({
                   id: authData.user.id,
                   email: authData.user.email,
                   full_name: authData.user.user_metadata?.full_name || 'User',
                   role: null, // No role = No access
                   is_active: true
-                }
-              ])
-              .select()
-              .single(),
-            5000 // 5 second timeout (reduced from 8s)
-          );
+                } as any)
+                .select()
+                .single() as unknown as Promise<any>,
+              10000 // 10 second timeout
+            );
 
-          if (createResult.data && !createResult.error) {
-            userData = createResult.data;
+            if (createResult.data && !createResult.error) {
+              userData = createResult.data;
+            } else {
+              userError = createResult.error;
+            }
           } else {
-            userError = createResult.error;
+            userError = emailResult.error || new Error('Failed to fetch user data');
           }
         } else {
           userError = idResult.error || new Error('Failed to fetch user data');
@@ -319,9 +335,11 @@ const Login = () => {
       
       // Clear cache on login to ensure fresh data (non-blocking)
       import('@/utils/cache').then(({ clearCache }) => {
-        clearCache().catch(() => {
+        try {
+          clearCache();
+        } catch (error) {
           // Non-fatal
-        });
+        }
       }).catch(() => {
         // Non-fatal
       });
