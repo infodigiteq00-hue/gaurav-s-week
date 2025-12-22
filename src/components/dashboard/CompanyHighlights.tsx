@@ -66,32 +66,63 @@ const CompanyHighlights = ({ onSelectProject }: CompanyHighlightsProps) => {
     try {
       const api = (await import('@/lib/api')).default;
       
-      // Get user email from users table (project_members uses email, not user_id)
-      let userEmail = '';
-      try {
-        const userResponse = await api.get(`/users?id=eq.${userId}&select=email`);
-        const userData = userResponse.data as any[];
-        if (userData && Array.isArray(userData) && userData.length > 0) {
-          userEmail = userData[0].email;
+      // Get user email from localStorage first (faster, already available)
+      let userEmail = localStorage.getItem('userEmail') || '';
+      
+      // Fallback: Get user email from users table if not in localStorage
+      if (!userEmail) {
+        try {
+          const userResponse = await api.get(`/users?id=eq.${userId}&select=email`);
+          const userData = userResponse.data as any[];
+          if (userData && Array.isArray(userData) && userData.length > 0) {
+            userEmail = userData[0].email;
+            // Store in localStorage for future use
+            if (userEmail) {
+              localStorage.setItem('userEmail', userEmail);
+            }
+          }
+        } catch (error) {
+          console.error('Error fetching user email from database:', error);
+          setAssignedProjectIds([]);
+          return;
         }
-      } catch (error) {
-        console.error('Error fetching user email:', error);
-        setAssignedProjectIds([]);
-        return;
       }
       
       if (!userEmail) {
-        console.warn('No email found for user:', userId);
+        console.warn('⚠️ No email found for user:', userId);
         setAssignedProjectIds([]);
         return;
       }
       
+      // Normalize email (trim and lowercase for consistent matching)
+      const normalizedEmail = userEmail.trim().toLowerCase();
+      
       // Query project_members by email (table uses email, not user_id)
-      const response = await api.get(`/project_members?email=eq.${userEmail}&select=project_id`);
-      const projectIds = (response.data as any[]).map((member: any) => member.project_id);
+      // Use ilike for case-insensitive matching to handle any case differences
+      const response = await api.get(`/project_members?email=ilike.${encodeURIComponent(normalizedEmail)}&select=project_id,email,role`);
+      const projectIds = (response.data as any[]).map((member: any) => member.project_id).filter(Boolean);
+      
+      if (projectIds.length > 0) {
+        console.log(`✅ Found ${projectIds.length} assigned projects for ${normalizedEmail}:`, projectIds);
+      } else {
+        // Debug: Check if there are any project_members entries with similar emails
+        console.warn(`⚠️ No assigned projects found for ${normalizedEmail}. Checking for similar emails...`);
+        try {
+          const allMembersResponse = await api.get(`/project_members?select=email,project_id,role&limit=100`);
+          const allEmails = (allMembersResponse.data as any[]).map((m: any) => m.email?.toLowerCase()).filter(Boolean);
+          const matchingEmails = allEmails.filter((e: string) => e.includes(normalizedEmail.split('@')[0]));
+          if (matchingEmails.length > 0) {
+            console.warn(`⚠️ Found similar emails in project_members:`, matchingEmails);
+            console.warn(`💡 Tip: Ensure the email in project_members matches exactly: ${normalizedEmail}`);
+          }
+        } catch (debugError) {
+          // Ignore debug errors
+        }
+      }
+      
       setAssignedProjectIds([...new Set(projectIds)]); // Remove duplicates
     } catch (error) {
-      console.error('Error fetching assigned projects:', error);
+      console.error('❌ Error fetching assigned projects:', error);
       setAssignedProjectIds([]);
     }
   };

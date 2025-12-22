@@ -278,29 +278,38 @@ export const fastAPI = {
         // All other roles (project_manager, vdcr_manager, editor, viewer) see only assigned projects
         let assignedProjectIds = [];
         
-        // Get user email from users table to query project_members (table uses email, not user_id)
+        // Get user email from localStorage first (faster, already available)
         let userEmail = '';
         try {
-          const userResponse = await api.get(`/users?id=eq.${userId}&select=email`);
-          if (userResponse.data && userResponse.data.length > 0) {
-            userEmail = userResponse.data[0].email;
+          // Try localStorage first
+          const storedUserData = JSON.parse(localStorage.getItem('userData') || '{}');
+          userEmail = storedUserData.email || localStorage.getItem('userEmail') || '';
+          
+          // Fallback: Get user email from users table if not in localStorage
+          if (!userEmail) {
+            const userResponse = await api.get(`/users?id=eq.${userId}&select=email`);
+            if (userResponse.data && Array.isArray(userResponse.data) && userResponse.data.length > 0) {
+              userEmail = userResponse.data[0].email;
+            }
           }
         } catch (error) {
           console.error('❌ Error fetching user email:', error);
         }
         
         if (userEmail) {
+          // Normalize email (trim and lowercase for consistent matching)
+          const normalizedEmail = userEmail.trim().toLowerCase();
+          
           // Check project_members table for multiple project assignments using email
-          // console.log('🔍 DEBUG: Fetching project assignments for user email:', userEmail);
-          const membersResponse = await api.get(`/project_members?email=eq.${userEmail}&select=project_id`);
-          // console.log('🔍 DEBUG: Project members response:', membersResponse.data);
-          const memberProjectIds = (membersResponse.data as any[]).map((member: any) => member.project_id);
-          // console.log('🔍 DEBUG: Extracted project IDs:', memberProjectIds);
+          // Use ilike for case-insensitive matching to handle any case differences
+          const membersResponse = await api.get(`/project_members?email=ilike.${encodeURIComponent(normalizedEmail)}&select=project_id`);
+          const memberProjectIds = (membersResponse.data as any[]).map((member: any) => member.project_id).filter(Boolean);
           assignedProjectIds = [...memberProjectIds];
           
           // Remove duplicates
           assignedProjectIds = [...new Set(assignedProjectIds)];
-          // console.log('🔍 DEBUG: Final assigned project IDs:', assignedProjectIds);
+          
+          console.log(`✅ Found ${assignedProjectIds.length} assigned projects for ${normalizedEmail}`);
           
           if (assignedProjectIds.length > 0) {
             // Get projects for assigned project IDs (also filter by firm_id for security)
@@ -308,6 +317,8 @@ export const fastAPI = {
             const response = await api.get(`/projects?firm_id=eq.${firmId}&id=in.(${projectIdsString})&select=*&order=created_at.desc`);
             projects = (response.data as any[]) || [];
           }
+        } else {
+          console.warn(`⚠️ No email found for user ${userId}, cannot fetch assigned projects`);
         }
         // If no assigned projects or no email found, return empty array
       } else {

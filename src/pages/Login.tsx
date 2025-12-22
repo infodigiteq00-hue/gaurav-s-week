@@ -250,6 +250,29 @@ const Login = () => {
               .maybeSingle() as unknown as Promise<any>,
             5000 // 5 second timeout
           );
+<<<<<<< HEAD
+
+          if (emailResult.data && !emailResult.error) {
+            userData = emailResult.data;
+            console.log('✅ User found by email:', emailResult.data.email);
+          } else if (emailResult.error?.code === 'PGRST116') {
+            // User not found by email either - create new record
+            const createResult = await withTimeout(
+              supabase
+                .from('users')
+                .insert({
+                  id: authData.user.id,
+                  email: authData.user.email,
+                  full_name: authData.user.user_metadata?.full_name || 'User',
+                  role: null, // No role = No access
+                  is_active: true
+                } as any)
+                .select()
+                .single() as unknown as Promise<any>,
+              10000 // 10 second timeout
+            );
+
+=======
 
           if (emailResult.data && !emailResult.error) {
             userData = emailResult.data;
@@ -267,11 +290,13 @@ const Login = () => {
                     role: null, // No role = No access
                     is_active: true
                   }
-                ] as any)
+                ])
                 .select()
                 .single() as unknown as Promise<any>,
               5000 // 5 second timeout (reduced from 8s)
             );
+
+>>>>>>> gaurav/main
             if (createResult.data && !createResult.error) {
               userData = createResult.data;
             } else {
