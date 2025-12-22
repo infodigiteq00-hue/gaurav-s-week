@@ -259,18 +259,19 @@ const Login = () => {
             const createResult = await withTimeout(
               supabase
                 .from('users')
-                .insert({
-                  id: authData.user.id,
-                  email: authData.user.email,
-                  full_name: authData.user.user_metadata?.full_name || 'User',
-                  role: null, // No role = No access
-                  is_active: true
-                } as any)
+                .insert([
+                  {
+                    id: authData.user.id,
+                    email: authData.user.email,
+                    full_name: authData.user.user_metadata?.full_name || 'User',
+                    role: null, // No role = No access
+                    is_active: true
+                  }
+                ] as any)
                 .select()
                 .single() as unknown as Promise<any>,
-              10000 // 10 second timeout
+              5000 // 5 second timeout (reduced from 8s)
             );
-
             if (createResult.data && !createResult.error) {
               userData = createResult.data;
             } else {
